@@ -5,115 +5,141 @@ Windows, without MSI Afterburner: measure a baseline, undervolt + overclock the 
 prove it's still *correct*, prove it's *stable*, and re-apply everything at logon.
 
 Everything here was developed on a Core Ultra 5 250K Plus + RTX 3060 12 GB, but the
-scripts derive per-card values themselves — the numbers below are *this card's*
-outcome, not requirements.
+scripts measure or parameterise per-card values — the numbers below are *this card's*
+outcome, not requirements. New here? Read `docs/QUICKSTART.md` first.
 
 ## What's inside
 
 | Path | What it is |
 |---|---|
 | `scripts/undervolt_sweep.py` + `UNDERVOLT.md` | The main tool: baseline measurement, voltage/clock steps, correctness gates, long-context tests, CSV summary |
-| `scripts/bench-strata.ps1` | 24k-token benchmark harness against the local Strata API (runs + warm/cold timing passes, optional HWiNFO telemetry) |
-| `scripts/hwinfo-bench-collect.py` | HWiNFO64 telemetry collector (1 Hz CSV; writes at the end — the file appearing late is normal) |
-| `scripts/hwinfo_reader.py` | HWiNFO sensor-name resolution used by `undervolt_sweep.py` (imported at runtime — must sit next to it) |
-| `scripts/hwlib.py` | Shared helpers imported by `sustained_inference_test.py` and the sweep's Strata client (must sit next to them) |
+| `scripts/bench_suite.py` + `docs/SUITE.md` | Undervolt / memory / core sweeps with step-order control — `--order interleaved` gives A/B/A/B (seeded, `order_index` per row) |
+| `scripts/bench-strata.ps1` | Benchmark harness against the local Strata API (runs + warm/cold timing passes, optional HWiNFO telemetry) |
+| `scripts/hwinfo-bench-collect.py` | HWiNFO64 telemetry collector (1 Hz CSV; rows flushed every ~30 s, summary at the end) |
+| `scripts/hwinfo_reader.py` | HWiNFO shared-memory reader used by the sweep (must sit next to it) |
+| `scripts/hwlib.py` | Read-only CPU/RAM/GPU telemetry helpers (must sit next to its importers) |
 | `scripts/analyze-load.py` | Working-time stats from a telemetry CSV (`analyze-load.py <csv> --load 80`) |
-| `scripts/make-power-chart.py` | Power/temp/clock chart (`make-power-chart.py <csv> <out.html>`, positional args only) |
-| `scripts/gpu-tune.py` | NVML power-limit + clock status/apply (`gpu-tune.py apply --pl 187`) |
-| `scripts/gpu-tune.bat` | Logon re-application template (edit the paths to your machine) |
+| `scripts/make-power-chart.py` | Power/temp/clock chart (`make-power-chart.py <csv> out.html ["title"]`) |
+| `scripts/gpu-tune.py` | NVML power-limit + clock status/apply/reset (`gpu-tune.py apply --pl 187`) |
+| `scripts/gpu-tune.bat` | Logon re-application template — **edit the paths AND the per-card values** |
+| `scripts/undervolt-tool.cmd` | Wrapper to call the curve tool through `cmd` (avoids the PowerShell hang) |
 | `scripts/analyze_bench.py`, `ANALYZER.md`, `sustained_inference_test.py` | Longer-run analysis and sustained-inference testing |
-| `scripts/bench_suite.py` | Step-order control wrapping the undervolt/memory/core sweeps — `--order interleaved` gives A/B/A/B (seeded, `order_index` recorded per row) |
-| `scripts/prompts/` | The benchmark prompts used for every number in this kit — the sweep loads them from the `prompts/` folder next to the scripts, so keep them there |
-| `examples/` | One complete real session: telemetry CSVs, logs, sweep summaries, charts, notes |
+| `scripts/prompts/` | The benchmark prompts — the sweep loads them from `prompts/` next to the scripts, so keep them there |
+| `docs/` | `QUICKSTART.md`, `SUITE.md`, `requirements.txt` |
+| `examples/` | One real session: telemetry CSVs, logs, charts, notes |
 
 ## Prerequisites
 
-- Windows 11, recent NVIDIA driver, Python 3.11+, HWiNFO64 installed
-- Strata (local LLM app) with its API reachable on localhost
-- `simple-nvidia-undervolt.exe` (vuplea) — **linked, not bundled**: grab the release
-  from the project page and point the scripts at it (`--tool <path>`)
-- Administrator rights for the NVML/NVAPI calls
+- Windows 11, recent NVIDIA driver, Python 3.11+.
+- `pip install -r docs/requirements.txt` (nvidia-ml-py 12.x for `gpu-tune.py`).
+- **HWiNFO64**: enable *Settings → Shared Memory Support*, then open the **Sensors**
+  window. Set the sensor polling period to ≤ 1000 ms for full 1 Hz data. The free
+  edition stops publishing after ~12 h per session — restart it for long soaks.
+- **Strata** running with your model loaded (the harness auto-discovers its local
+  API). For another OpenAI-compatible server, pass `--api-url` / `--api-key` /
+  `--model` to the sweep.
+- `simple-nvidia-undervolt.exe` (vuplea) — **linked, not bundled**: grab a release
+  from <https://github.com/vuplea/simple-nvidia-undervolt/releases>, **pin the
+  version you tested** (this kit ran against 1.0.11+9ad9d92db), and point the scripts at it (`--tool <path>`).
+- Administrator rights for the NVML/NVAPI calls (open an elevated terminal).
 
 ## The path (what we did, in order)
 
 1. **Baseline first.** Run `bench-strata.ps1` on stock settings and record tokens/sec,
-   power and clocks. Every claim below is relative to a *same-day stock baseline*,
-   measured minutes apart — that's the only honest comparison.
+   power and clocks. If scripts are blocked: `powershell -ExecutionPolicy Bypass -File
+   .\bench-strata.ps1 ...`. Every claim below is relative to a *same-day stock baseline*.
 2. **Find your power ceiling.** `gpu-tune.py status` prints the allowed PL range;
-   raise it (`apply --pl <max>`) — more headroom lets the card hold clock instead of
+   raise it (`apply --pl <max>`) — headroom lets the card hold clock instead of
    trading it for power.
-3. **Undervolt sweep.** `undervolt_sweep.py --dry-run` prints the plan (it measures
-   your baseline and peak voltage itself). Then run it for real. It gates every step
-   on correctness, so a "faster" config that starts answering differently never wins.
+3. **Undervolt sweep.** `undervolt_sweep.py --dry-run` prints the plan and checks
+   (it changes nothing and sends no requests). The *real* run measures your baseline
+   and peak voltage itself, then gates every step on correctness — a "faster" config
+   that starts answering differently never wins.
 4. **Order matters.** Power limit first (NVML), *then* the curve tool. Reversing the
    order can wipe the curve you just wrote.
-5. **Persist it.** A scheduled task at logon runs `gpu-tune.bat` (self-elevating).
-   At a real logon the GPU is cold and the apply lands exactly on target; applied
-   warm it can land one driver bin higher — harmless (still below stock peak).
-6. **Verify.** Correctness suite (known-answer questions) + a long sustained run
-   (`bench-strata.ps1 -Runs 16` or `sustained_inference_test.py`), then
-   `analyze-load.py` and `make-power-chart.py` on the telemetry.
+5. **Persist it.** Create a logon task that runs elevated (no UAC prompt each boot):
+   `schtasks /Create /TN "GPU tune" /TR "\"C:\path\to\gpu-tune.bat\"" /SC ONLOGON /RL HIGHEST /F`.
+   The `.bat` self-elevates if launched manually. The curve tool is always called with
+   `--no-persist`, so this task is the *only* thing re-applying at logon — don't also
+   let the tool persist its own task. At a cold logon the apply lands on target; applied
+   warm it can land one driver bin higher (still below stock peak).
+6. **Verify.** Known-answer suite + a long run (`bench-strata.ps1 -Runs 16` or
+   `sustained_inference_test.py`), then `analyze-load.py` and `make-power-chart.py`.
 
 ## Per-card notes (learned the hard way — read these)
 
 - **Memory offsets land short.** On this card/driver the *measured* memory clock sits
   ~200 MHz below the configured offset: +500 → 7801 running, +700 → 8001 running.
-  Don't trust the configured number — verify with nvidia-smi/HWiNFO under load and
-  raise the offset until the *measured* clock hits your target. The sweep's memory
-  gate needs a matching tolerance (`--mem-tol 300`).
-- **Peak voltage is per-card.** The 1081 mV reference and the 993 mV cap here are
-  this card's. The sweep measures yours; use what it reports.
+  Verify with nvidia-smi/HWiNFO under load and raise the offset until the *measured*
+  clock hits target; the gate needs a matching tolerance (`--mem-tol 300`). On
+  error-correcting memory (GDDR6X) an overcooked offset can lose throughput silently —
+  confirm tok/s and correctness, not just the clock.
+- **Peak voltage is per-card.** The 1081 mV reference here is this card's; the sweep
+  measures yours. The tool bins the cap to the nearest curve anchor (995 mV requested
+  → 993 mV written), so read the recorded voltage rather than assuming the request.
 - **Prose/code similarity is intrinsically noisy.** Two identical temp-0 requests
-  diverge (0.3–0.5 similarity) even at stock voltage. Compare similarity against your
-  own same-day baseline, never against an absolute number. Count outputs and
-  known-answer questions are the reliable correctness signal.
-- **Invoke the undervolt tool through a `.cmd` wrapper** with an elevated `cmd /c` —
-  called directly from PowerShell it hangs waiting on input. UAC prompts can be
-  declined; just retry.
-- **Telemetry CSVs flush at the end** of a collection window. "File not on disk yet"
-  is not a failure — check the collector process instead.
+  diverge (0.2–0.5 similarity) even at stock. Compare against your own same-day
+  baseline, never an absolute number. Count outputs and known-answer questions are the
+  reliable correctness signal.
+- **Invoke the curve tool through `cmd`**, not directly from PowerShell (it can hang
+  waiting on input). Use the shipped `undervolt-tool.cmd` wrapper from an elevated
+  terminal. If a UAC prompt is declined the tuning was **not** applied — re-run and accept.
+- **Telemetry is flushed incrementally** (~30 s) by the collector, so a kill no longer
+  loses the capture; the per-phase summary is written at the end.
 
 ## Statistics & honesty (built in after an external code review)
 
 - **Speed comes from the count workload.** `--runs` defaults to 3 — keep it (or raise
-  it) on the trustworthy signal. Known-answer QA is correctness-only in the summary:
-  its speed columns are blanked, because a 10-token answer's tok/s is noise.
-- **Watch draft acceptance.** Any decode row whose acceptance differs from baseline by
-  more than ~3 points is flagged `acceptance-drift vs baseline` — treat that row's
-  speed delta with suspicion. For meaningful long-context decode, raise
-  `--long-decode-tokens` (400 → 1500+) so acceptance averages out.
-- **Drift control: `--recheck-baseline`.** Re-measures stock at the end (A/B/A). If the
-  final baseline differs from the first by more than ~3%, the log carries a
-  `DRIFT WARNING` — the session is contaminated and the deltas need care.
-- **Interleave instead of blocks.** Block ordering lets temperature drift ride along
-  with the tuning effect. `bench_suite.py --order interleaved` alternates steps
+  it). Known-answer QA is correctness-only: its speed columns are blanked, because a
+  10-token answer's tok/s is noise.
+- **Watch draft acceptance.** A decode row whose acceptance differs from *its own
+  workload's* baseline by > ~3 points is flagged `acceptance-drift vs baseline` — treat
+  that row's speed delta with suspicion. Raise `--long-decode-tokens` (→ 1500+) so
+  acceptance averages out.
+- **Drift control: `--recheck-baseline`.** Re-measures stock at the end (A/B/A), judged
+  on the count signal; a > ~3% move logs a `DRIFT WARNING`.
+- **Interleave instead of blocks.** `bench_suite.py --order interleaved` alternates steps
   (lowest/highest/2nd-lowest/…) with a seeded, recorded order.
-- **Read the spread, not just the median.** Summaries carry `decode_tok_s_min` and
-  `decode_tok_s_max` per step so you can see overlap yourself.
-- **The bench harness is self-describing.** `bench-strata.ps1` stamps GPU state
-  (driver, power limit, clocks, temp) into `telemetry/gpu-state_*.txt`, samples 5 s
-  of GPU idle first and warns if something else is using the card, and auto-extends
-  the telemetry window when `-TeleDuration` would truncate the run.
+- **Read the spread, not just the median.** Summaries carry `decode_tok_s_min`/`max` per
+  step so you can see overlap yourself.
+- **The cap lands approximately.** The tool may settle a bin high; for confidence in a
+  published tune run with `--strict-voltage` so an over-cap landing stops the sweep.
+- **The harness is self-describing.** `bench-strata.ps1` stamps GPU state into
+  `telemetry/gpu-state_*.txt`, samples 5 s of GPU idle first and warns if busy, and
+  auto-extends the telemetry window so long soaks aren't truncated.
 
-## Before you reuse: machine-specific paths
+## Before you reuse: machine-specific paths AND values
 
-Several shipped files still contain the paths of the machine that built this kit
-(`C:\Users\ME\...`, `C:\LocalAI\...`): `bench-strata.ps1`, `gpu-tune.bat`,
-`analyze_bench.py`, `sustained_inference_test.py`, `ANALYZER.md`. Search for
-`Users\ME` and `LocalAI` and point them
-at your own installs. The one you *must* edit for logon re-application is
-`gpu-tune.bat` (Python, tool and log paths).
+Some shipped files still carry this machine's paths (`C:\Users\ME\...`, `C:\LocalAI\...`):
+`bench-strata.ps1`, `gpu-tune.bat`, `analyze_bench.py`, `sustained_inference_test.py`,
+`ANALYZER.md`. Search for `Users\ME` and `LocalAI` and point them at your installs.
+For logon re-application you **must** edit `gpu-tune.bat`: the Python/tool/log paths
+*and* the per-card tuning values (`--pl`, `--peak-mv`, `--mhz`, `--mem-offset`).
+
+## If anything goes wrong
+
+- **Reboot** — tuning doesn't survive a reboot without the logon task.
+- `python gpu-tune.py reset` — clears NVML locks/offsets, restores default PL.
+- `undervolt-tool.cmd clear` — resets the curve, memory offset and voltage boost.
+- Save your work before sweeps; an unstable undervolt can crash the driver.
 
 ## What this machine's example shows (RTX 3060 12 GB)
+
+> These numbers come from the original single-run session (n=1 per workload). Treat
+> single-digit-% speed deltas as within noise; reproduce with `--runs 3+`, an idle GPU,
+> and read the min/max spread before quoting them.
 
 - **Speed:** +3–7% over stock on code/count/prose/prefill; **power −9 to −16%**;
   **tokens/joule +13–25%**; hotspot −6 to −10 °C.
 - **Correctness:** 5/5 known-answer questions at stock *and* at the locked config
-  (both memory offsets tested) — `examples/reports/`.
+  (both memory offsets tested) — see `examples/logs/qa700-sweep.log` and
+  `examples/logs/qa-long-newengine-sweep.log`.
 - **Stability:** 53-minute soak, 18 full 24k generations, zero drift, zero crashes —
   `examples/telemetry/hw_20270101-100847.csv`, `examples/charts/power-pattern-soak.html`.
 - **Engine update A/B:** decode unchanged, first-token stalls eliminated, fewer power
   excursions — `examples/notes/new-engine-benchmark.md`.
-- **RAM speed:** DDR5-7000 vs 5600 was worth ~1–3% decode — capacity mattered more.
+- **RAM speed:** DDR5-7000 vs 5600 was worth ~1–3% decode *for this MoE setup that spills
+  into system RAM* — near zero if your model fits fully in VRAM. Capacity mattered more.
 
-Open any `examples/charts/*.html` in a browser to see the raw traces behind the claims.
+Open any `examples/charts/*.html` in a browser to see the raw traces. Regenerate them
+from your own telemetry with `make-power-chart.py <csv> out.html "your title"`.

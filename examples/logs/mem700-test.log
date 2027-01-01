@@ -2,8 +2,8 @@ API:     http://127.0.0.1:18500
 Model:   qwen4-35b-a3b-gsq-rco-iq3_xxs
 Max tok: 24000 per run, 2 run(s)
 
-Prompt:    C:\Users\ME\Documents\Strata\Workspace\coding-bench.txt (595 chars)
-HWiNFO:    C:\Users\ME\Documents\Strata\Workspace\telemetry\hw_20270101-113102.csv
+Prompt:    C:\Users\<user>\Documents\Strata\Workspace\coding-bench.txt (595 chars)
+HWiNFO:    C:\Users\<user>\Documents\Strata\Workspace\telemetry\hw_20270101-113102.csv
 Warming up...
 Run 1 / 2 ...
 Run 2 / 2 ...
@@ -54,7 +54,7 @@ Engine log for this benchmark:
   [strata] done: 24000 tokens in 164 s (146.9 tok/s) (length, cancel=False), expert cache 97.2% hit (+0.2% of the routed experts over PCIe) [request df6b43ea905f, 2027-01-01 11:40:33]
   [strata] done: 24000 tokens in 162 s (148.7 tok/s) (length, cancel=False), expert cache 97.3% hit (+0.1% of the routed experts over PCIe) [request 70d720f337b9, 2027-01-01 11:43:15]
 
-HWiNFO telemetry: 719 samples over 720.5 s -> C:\Users\ME\Documents\Strata\Workspace\telemetry\hw_20270101-113102.csv
+HWiNFO telemetry: 719 samples over 720.5 s -> C:\Users\<user>\Documents\Strata\Workspace\telemetry\hw_20270101-113102.csv
   Derived:
     gpu_power_peak_w               177.9
     gpu_temp_peak_c                64.2

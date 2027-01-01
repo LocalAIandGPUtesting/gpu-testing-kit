@@ -11,7 +11,7 @@ memory / core-clock sweeps, use `bench_suite.py` (see `SUITE.md`).
 
 1. Install `simple-nvidia-undervolt` (vuplea) from
    <https://github.com/vuplea/simple-nvidia-undervolt/releases>. Put it on PATH,
-   next to the script, or pass `--tool PATH`. **Pin the release you tested** —
+   next to the script, or pass `--tool PATH`. **Pin the release you tested** (this kit ran against 1.0.11+9ad9d92db) —
    the tool's behaviour has changed between releases. Skip this for `--manual`.
 2. Set the power limit yourself, e.g. `python gpu-tune.py apply --pl <max>`
    (run `gpu-tune.py status` first to see the allowed range). The script checks
