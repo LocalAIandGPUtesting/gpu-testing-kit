@@ -99,8 +99,8 @@ outcome, not requirements.
 
 Several shipped files still contain the paths of the machine that built this kit
 (`C:\Users\ME\...`, `C:\LocalAI\...`): `bench-strata.ps1`, `gpu-tune.bat`,
-`undervolt_sweep.py`, `analyze_bench.py`, `sustained_inference_test.py`,
-`ANALYZER.md`, `UNDERVOLT.md`. Search for `Users\ME` and `LocalAI` and point them
+`analyze_bench.py`, `sustained_inference_test.py`, `ANALYZER.md`. Search for
+`Users\ME` and `LocalAI` and point them
 at your own installs. The one you *must* edit for logon re-application is
 `gpu-tune.bat` (Python, tool and log paths).
 

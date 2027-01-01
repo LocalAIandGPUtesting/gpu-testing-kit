@@ -549,8 +549,11 @@ class SuiteSweep(uv.Sweep):
         for row, key, dec, pre, pw, tpj in out_rows:
             b = base.get(key)
             if b:
-                row["decode_change_pct"] = uv.r1(uv.pct_change(dec, b[0]))
-                row["prefill_change_pct"] = uv.r1(uv.pct_change(pre, b[1]))
+                # correctness rows: speed is noise — keep the blanking from the
+                # first loop (do NOT repopulate the speed change columns here).
+                if row.get("kind") != "correctness":
+                    row["decode_change_pct"] = uv.r1(uv.pct_change(dec, b[0]))
+                    row["prefill_change_pct"] = uv.r1(uv.pct_change(pre, b[1]))
                 row["power_change_pct"] = uv.r1(uv.pct_change(pw, b[2]))
                 row["tpj_change_pct"] = uv.r1(uv.pct_change(tpj, b[3]))
             final.append(row)
@@ -562,14 +565,14 @@ class SuiteSweep(uv.Sweep):
                     and abs(rate - ba) > 0.03:
                 row["flags"] = "; ".join([x for x in [row["flags"],
                     "acceptance-drift vs baseline (%+.3f)" % (rate - ba)] if x])
-        # A/B/A drift control: warn if the end-of-session stock re-run moved
+        # A/B/A drift control: judge drift on the trustworthy count signal only.
+        # (QA speed is ramp-up noise and would raise false drift alarms.)
         for row in final:
-            if row["step"] == "baseline-check":
+            if row["step"] == "baseline-check" and row["workload"] == "count":
                 ch = uv.fnum(row.get("decode_change_pct"))
                 if ch is not None and abs(ch) > 3.0:
-                    self.log("DRIFT WARNING: %s baseline-check decode is %+.1f%% from baseline - "
-                             "session may be drift-contaminated; treat the deltas with care"
-                             % (row["workload"], ch))
+                    self.log("DRIFT WARNING: count baseline-check decode is %+.1f%% from baseline - "
+                             "session may be drift-contaminated; treat the deltas with care" % ch)
         path = self.out / "suite_summary.csv"
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fields)

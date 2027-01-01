@@ -1157,11 +1157,11 @@ class Sweep:
                 row["flags"] = "; ".join([x for x in [row["flags"],
                     "acceptance-drift vs baseline (%+.3f)" % (rate - ba)] if x])
         for row in out_rows:
-            if row["step"] == "baseline-check":
+            if row["step"] == "baseline-check" and row["workload"] == "count":
                 ch = fnum(row.get("decode_change_pct"))
                 if ch is not None and abs(ch) > 3.0:
-                    self.log("DRIFT WARNING: %s baseline-check decode is %+.1f%% from baseline - "
-                             "session may be drift-contaminated; treat the deltas with care" % (row["workload"], ch))
+                    self.log("DRIFT WARNING: count baseline-check decode is %+.1f%% from baseline - "
+                             "session may be drift-contaminated; treat the deltas with care" % ch)
         path = self.out / "undervolt_summary.csv"
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fields)

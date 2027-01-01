@@ -97,7 +97,8 @@ def ram_stats():
         if value:
             _total_ram_gb = value / 1024 ** 2
     raw = _ps("(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory")
-    free_gb = _num(raw.splitlines()[0] if raw else None) / 1024 ** 2
+    value = _num(raw.splitlines()[0] if raw else None)
+    free_gb = value / 1024 ** 2 if value is not None else None
     used = (_total_ram_gb - free_gb) if (_total_ram_gb and free_gb) else None
     return used, _total_ram_gb
 
