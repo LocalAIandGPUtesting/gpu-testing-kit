@@ -1,0 +1,6 @@
+# generated at run time
+/telemetry/
+*.stop
+__pycache__/
+*.pyc
+.venv/

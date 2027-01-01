@@ -70,6 +70,15 @@ outcome, not requirements.
 - **Telemetry CSVs flush at the end** of a collection window. "File not on disk yet"
   is not a failure — check the collector process instead.
 
+## Before you reuse: machine-specific paths
+
+Several shipped files still contain the paths of the machine that built this kit
+(`C:\Users\ME\...`, `C:\LocalAI\...`): `bench-strata.ps1`, `gpu-tune.bat`,
+`undervolt_sweep.py`, `analyze_bench.py`, `sustained_inference_test.py`,
+`ANALYZER.md`, `UNDERVOLT.md`. Search for `Users\ME` and `LocalAI` and point them
+at your own installs. The one you *must* edit for logon re-application is
+`gpu-tune.bat` (Python, tool and log paths).
+
 ## What this machine's example shows (RTX 3060 12 GB)
 
 - **Speed:** +3–7% over stock on code/count/prose/prefill; **power −9 to −16%**;
