@@ -2,7 +2,7 @@
 
 Measures a local LLM's tokens/s, power, temperature and output correctness at
 stock core voltage and at undervolt steps, on Windows, without MSI Afterburner.
-Every claim is relative to a **same-day stock baseline** measured minutes apart.
+Every claim is relative to a **same-day reference** (stock core behaviour, configured memory offset and power limit) measured minutes apart.
 
 This doc matches the current script. For interleaved step order and the
 memory / core-clock sweeps, use `bench_suite.py` (see `SUITE.md`).
@@ -56,8 +56,9 @@ Manual mode (pauses so you apply each setting yourself):
     --long-decode-tokens 1500   decode after a long context (longer averages out draft luck)
     --contexts 4096 16384 32768
     --recheck-baseline     re-measure stock at the end (A/B/A); warns on >3% drift
-    --abort-similarity 0.5       similarity abort for count/prose/code
-    --abort-similarity-long 0.2  similarity abort for longctx_decode (noisier)
+    --factory-baseline     use zero reference memory offset and require factory power limit
+    --max-gpu-temp 85      stop the sweep on a sampled GPU core-temperature violation
+    --hwinfo-gpu-group    exact NVIDIA sensor group if identification is ambiguous
     --busy-load 80 / --busy-clock 1800   busy-sample filters (lower --busy-clock on slower cards)
     --no-idle-check        skip the pre-run GPU-busy warning
     --skip-realistic / --skip-correctness / --skip-long
@@ -71,11 +72,8 @@ Manual mode (pauses so you apply each setting yourself):
 2. **Undervolt steps:** cap = peak × (1 − pct/100), core clock held at target,
    memory held. Each step: apply → settle → a short streamed generation verifies
    under load that memory landed (within `--mem-tol`), the PL is right, and (for
-   undervolt steps) voltage stays near the cap → one discarded warmup → measured
-   workloads.
-3. **Restore** at the end and on any error / crash / Ctrl+C: stock voltage,
-   memory kept. `--no-persist` is always passed, so nothing re-applies at logon.
-   Restore also runs if the first tool apply fails mid-write.
+   undervolt steps) voltage stays near the cap → known-answer gate → one discarded warmup → measured workloads.
+3. **Recover** on completion, handled failure or Ctrl+C: reset the curve and memory offset to zero; keep the existing power limit. Check tool exit status and power readback. An arbitrary previous custom tune cannot be reconstructed, and a hard crash may bypass recovery. `--no-persist` leaves existing logon jobs unchanged.
 
 Workloads: `count` (fixed counting prompt — the reliable decode signal), `prose`,
 `code`, five `qa_*` known-answer questions (correctness only), `longctx_prefill`
@@ -91,14 +89,14 @@ All requests use temperature 0 and seed 1.
   If baseline and tuned ranges overlap, the delta is within noise.
 - **Watch draft acceptance.** A decode row whose acceptance differs from *its own
   workload's* baseline by > 0.03 is flagged `acceptance-drift vs baseline` — treat
-  that row's speed delta with suspicion (it may be speculative-decoding luck, not
+  that row's comparison is ineligible (it may be speculative-decoding luck, not
   clocks). Raise `--long-decode-tokens` so acceptance averages out.
 - **Drift control.** `--recheck-baseline` re-measures stock at the end; if it moved
   > 3% from the first baseline the log carries a `DRIFT WARNING`.
 - **Similarity is noisy.** Two identical temp-0 requests diverge (0.2–0.5) even at
   stock, especially long-context prose. Compare against your own same-day baseline,
   never an absolute number. Count outputs and known-answer questions are the
-  reliable correctness signal. longctx uses a lower abort threshold for this reason.
+  reliable correctness signal. Similarity is diagnostic only. Every completed counting line must match the expected sequence; a token-limited valid prefix is allowed.
 
 ## Per-card notes
 
@@ -118,7 +116,6 @@ All requests use temperature 0 and seed 1.
 - Undervolting can crash the driver or system. Finished rows are already appended;
   a request running at crash time is not saved.
 - Closing the terminal with the X button may skip restore. If so, run as admin:
-  `simple-nvidia-undervolt --mem-offset <your offset> --no-persist`, or reboot
-  (nothing persists without the logon task). `gpu-tune.py reset` also clears NVML knobs.
+  `simple-nvidia-undervolt --mem-offset 0 --no-persist`, or reboot after checking any existing logon task. Never assume reboot clears tuning that a scheduled task reapplies. `gpu-tune.py reset` also clears NVML knobs.
 - Engine per-request metrics (decode/prefill tok/s, draft acceptance) come from
-  Strata's `/metrics`; other OpenAI-compatible servers run but those columns may be blank.
+  Strata's `/metrics`; ambiguous or missing request records are excluded rather than guessed. Other compatible servers may have blank engine metrics. See [RELIABILITY.md](../docs/RELIABILITY.md).
