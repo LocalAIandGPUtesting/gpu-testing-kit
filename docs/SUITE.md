@@ -1,6 +1,6 @@
 # Benchmark suite — `bench_suite.py`
 
-Wraps `undervolt_sweep.py` (imported, not modified) and adds a **memory-offset
+Wraps `undervolt_sweep.py` and adds a **memory-offset
 sweep**, a **core-clock sweep**, and **step-order control** so temperature drift
 doesn't ride along with the tuning effect. Same workloads, telemetry, correctness
 checks and output format as the undervolt sweep.
@@ -17,18 +17,21 @@ Drop `--dry-run` to run for real (Administrator terminal).
 ## Step order (the drift control)
 
     --order sequential     # baseline first, then steps in order (default)
-    --order interleaved    # lowest, highest, 2nd-lowest, 2nd-highest, ...
-    --order random         # seeded shuffle
+    --order interleaved    # baseline first, then alternate candidate extremes
+    --order random         # baseline first, then seeded candidate shuffle
     --order-seed 1         # reproducible random order
 
 Every row records `order_index`, so you can reconstruct the actual sequence.
-A short **reference probe** (stock voltage, memory +500, no benchmark rows) runs
-first whatever the order, to measure peak voltage and stock core clock. If a step
-runs before the baseline, its similarity is back-filled from the saved outputs
-afterwards (`compare_with_baseline`).
+A short reference probe (no benchmark rows) measures voltage/clock first.
+Every measured sequence now starts with the baseline, regardless of candidate order.
+Add `--recheck-baseline` to re-measure the same reference at the end (A/B/A for one
+candidate); a >3% count-speed move logs a drift warning, and comparisons with
+detected workload drift or acceptance drift are ineligible.
 
-Add `--recheck-baseline` to re-measure stock at the very end (A/B/A); a > 3% move
-from the first baseline logs a `DRIFT WARNING`.
+For a full factory-reference comparison, clear external locks and tuning first
+and use `--factory-baseline` (requires the card's default power limit and uses zero
+reference memory offset). Otherwise the reference is a stock-core profile at
+the selected memory offset and power limit.
 
 ## Core-clock sweep safety
 
@@ -56,7 +59,7 @@ Same flags as the undervolt sweep (`--model`, `--api-url`, `--api-key`,
 `order_index`, `mem_offset_target`, `mem_target_mhz`, `busy_clock_min_mhz`),
 `suite_summary.csv` / `.txt` (per step/workload/context, with min/max spread,
 QA speed blanked, per-workload acceptance-drift flags), `outputs/`, `telemetry/`,
-`suite_log.txt`. Restore runs on exit, error, Ctrl+C and via `atexit`.
+`suite_log.txt`. Recovery runs on normal exit, handled error and Ctrl+C; the sweep also registers an exit handler. Recovery releases locks it applied, resets memory/core offsets and checks the power limit. It cannot reconstruct arbitrary prior tuning or guarantee cleanup after a driver/system crash.
 
 ## Notes
 
@@ -64,4 +67,5 @@ QA speed blanked, per-workload acceptance-drift flags), `outputs/`, `telemetry/`
   acceptance-drift flag, drift warning) match the standalone sweep.
 - `bench_suite.py sidecar` dispatches to a separate `sidecar_bench.py` (NPU/iGPU
   work) that is **not part of this kit** — it's external to the GPU-tuning path.
-- See `UNDERVOLT.md` for prerequisites, per-card notes and honesty guidance.
+- See [RELIABILITY.md](RELIABILITY.md) for new validity fields, request energy estimates, and validation procedure.
+- See [UNDERVOLT.md](../scripts/UNDERVOLT.md) for prerequisites, per-card notes and honesty guidance.
