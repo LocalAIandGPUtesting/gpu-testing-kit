@@ -26,6 +26,9 @@ class ClockOffset(ctypes.Structure):
 
 def init():
     n.nvmlInit()
+    if n.nvmlDeviceGetCount() != 1:
+        n.nvmlShutdown()
+        raise SystemExit("Exactly one NVIDIA GPU is required; refusing ambiguous tuning.")
     return n.nvmlDeviceGetHandleByIndex(0)
 
 

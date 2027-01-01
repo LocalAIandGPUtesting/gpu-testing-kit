@@ -16,8 +16,9 @@ Portability vs the machine-specific original:
   - memory base clock is queried from the card (--mem-base to override); the
     real->effective factor is --mem-clock-factor (4 on GDDR6; GDDR6X differs).
   - --mem-tol default 300 (covers the ~200 MHz landing-short); longctx_decode
-    uses a lower similarity abort threshold (--abort-similarity-long) because
-    stock temp-0 long-context output is intrinsically noisy (0.2-0.5).
+    no longer aborts on a similarity threshold because
+    stock temp-0 long-context output is intrinsically noisy (0.2-0.5). Similarity
+    is now diagnostic only; counting uses exact sequence validation.
   - restore() runs even if the first tool apply fails mid-write.
 
 Statistical safeguards (kept from v2, acceptance flag corrected):
@@ -29,10 +30,12 @@ Statistical safeguards (kept from v2, acceptance flag corrected):
 See UNDERVOLT.md for usage.
 """
 import argparse
+import ast
 import csv
 import ctypes
 import difflib
 import json
+import math
 import os
 import random
 import re
@@ -48,6 +51,7 @@ import urllib.request
 import uuid
 from datetime import datetime
 from pathlib import Path
+from benchmark_reliability import count_prefix_ok, estimate_energy, step_status
 
 LAB = Path(__file__).resolve().parent
 sys.path.insert(0, str(LAB))
@@ -55,6 +59,12 @@ PROMPTS_DIR = LAB / "prompts"
 
 REPORTS = LAB / "reports"
 MODEL = "qwen4-35b-a3b-gsq-rco-iq3_xxs"   # default only; override with --model
+
+# Workloads that represent a realistic task: hitting the token limit means the
+# task was truncated, not completed. Counting (intentional token-limit runs)
+# and prefill-only (intentional 1-token) workloads are excluded.
+REALISTIC_WORKLOADS = ("prose", "code", "longctx_decode")
+CONTEXT_MISMATCH_TOLERANCE = 0.10   # flag when any measured prompt differs >10% from target
 
 
 def _prompt_path(name):
@@ -173,7 +183,22 @@ RUN_FIELDS = [
     "pl_max_operating_voltage_frac", "pl_utilization_frac",
     "decode_tokens_per_joule", "similarity_vs_baseline", "exact_vs_baseline",
     "known_answer_pass", "flags", "output_file", "telemetry_file", "error",
-] + CPU_RUN_FIELDS
+] + CPU_RUN_FIELDS + ["reference_profile", "configured_power_limit_w", "request_gpu_energy_j",
+                      "request_cpu_package_energy_j", "request_telemetry_samples", "count_prefix_pass",
+                      "truncated", "code_syntax_ok"]
+
+SUMMARY_FIELDS = ["reference_profile", "configured_power_limit_w", "step_status", "recovery_status",
+                  "comparison_eligible", "wall_s_median", "wall_s_min", "wall_s_max",
+                  "output_tokens_median", "decode_metrics_n",
+                  "request_gpu_energy_j_median", "request_gpu_energy_j_n",
+                  "request_cpu_package_energy_j_median", "request_cpu_package_energy_j_n",
+                  # FIX 1: realistic-response truncation and task-completion status
+                  "truncated_runs", "task_completion", "code_syntax_pass",
+                  # FIX 2: requested vs actual context reporting
+                  "prompt_tokens_min", "prompt_tokens_median", "prompt_tokens_max",
+                  "prompt_reused_max", "prefill_cache_state",
+                  "context_diff_pct", "context_mismatch", "prompt_tokens_n", "prompt_read_median",
+                  "prompt_reused_n"]
 
 
 class StopSweep(Exception):
@@ -203,7 +228,10 @@ def smi_query(fields):
                        "--format=csv,nounits,noheader"])
     if rc != 0 or not out:
         raise StopSweep("nvidia-smi query failed: %s" % out)
-    first = out.splitlines()[0]
+    lines = out.splitlines()
+    if len(lines) != 1:
+        raise StopSweep("Multiple NVIDIA GPUs detected; automatic tuning is unsupported. Use a single NVIDIA GPU.")
+    first = lines[0]
     vals = []
     for x in first.split(","):
         x = x.strip().split()[0] if x.strip() else ""
@@ -234,9 +262,26 @@ def find_tool(explicit):
     return None
 
 
+def generated_python_syntax_ok(text):
+    """Parse Python source, accepting a single complete Markdown code fence."""
+    source = text.replace("\r\n", "\n").strip()
+    fenced = re.fullmatch(r"```(?:python|py)?[ \t]*\n(.*?)\n```[ \t]*", source,
+                          flags=re.IGNORECASE | re.DOTALL)
+    if fenced:
+        source = fenced.group(1)
+    if not source.strip():
+        return False
+    try:
+        ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, OverflowError):
+        return False
+    return True
+
+
 def fnum(x):
     try:
-        return float(x)
+        v = float(x)
+        return v if math.isfinite(v) else None
     except (TypeError, ValueError):
         return None
 
@@ -276,16 +321,26 @@ class Sampler(threading.Thread):
         self.mapping = dict(Sampler.mapping_template)
         self.error = None
 
-    def resolve(self):
+    def resolve(self, gpu_group=None):
+        self.mapping = {}  # do not inherit stale mappings from a previous probe
         res = self.h.read_sensors()
         if not res.get("ok"):
             raise StopSweep("HWiNFO shared memory not reachable: %s. Start "
                             "HWiNFO64 with Shared Memory Support and the "
                             "Sensors window open." % res.get("error"))
+        candidates = {r["sensor"] for r in res["readings"]
+                      if r["label"].strip().lower() == "gpu core load"
+                      and "nvidia" in r["sensor"].lower()}
+        if gpu_group:
+            candidates = {g for g in candidates if g == gpu_group}
+        if len(candidates) != 1:
+            raise StopSweep("Cannot identify exactly one NVIDIA HWiNFO GPU group. "
+                            "Check sensor names and use --hwinfo-gpu-group if needed.")
+        group = next(iter(candidates))
         for r in res["readings"]:
             lab = r["label"].strip().lower()
             col = HW_LABELS.get(lab)
-            if col and col not in self.mapping:
+            if r["sensor"] == group and col and col not in self.mapping:
                 self.mapping[col] = (r["sensor"], r["label"])
         missing = [c for c in HW_COLS if c not in self.mapping]
         try:
@@ -334,7 +389,7 @@ class Sampler(threading.Thread):
         vals = {}
         for r in res["readings"]:
             vals[(r["sensor"], r["label"])] = r["value"]
-        row = {"t": time.time()}
+        row = {"t": time.time(), "monotonic_s": time.monotonic()}
         for col in HW_COLS:
             key = self.mapping.get(col)
             row[col] = vals.get(key) if key else None
@@ -353,9 +408,13 @@ class Sampler(threading.Thread):
 
     def run(self):
         while not self.stop_evt.is_set():
-            row = self.sample_once()
-            if row:
-                self.rows.append(row)
+            try:
+                row = self.sample_once()
+                if row:
+                    self.rows.append(row)
+            except Exception as exc:
+                self.error = str(exc)
+                break
             self.stop_evt.wait(1.0)
 
     def stop(self):
@@ -469,36 +528,31 @@ def _rec_epoch(v):
     return None
 
 
-def request_record(metrics, t_start, wall_s=None, completion_tokens=None):
-    """The finished-request record for the request we just sent.
+def request_record(metrics, t_start, wall_s=None, completion_tokens=None, request_id=None):
+    """Use an exact response ID when present, otherwise require a unique timed match.
 
-    Picks the newest record whose time is at/after t_start. If record times
-    are missing or on another clock, falls back to the newest record (the
-    list is newest-first) and marks it, and flags a completion-token
-    mismatch so a wrong match is visible in the results.
+    Never silently substitute the newest record. Strata versions lacking an
+    identifiable record still yield client wall time and response usage.
     """
     recs = metrics.get("requests") or []
     if not recs:
         return {}, "no request records in /metrics"
+    def tokens_match(r):
+        return completion_tokens is None or fnum(r.get("output_tokens")) == fnum(completion_tokens)
+    if request_id:
+        exact = [r for r in recs if request_id in (r.get("id"), r.get("request_id"))]
+        if exact:
+            if len(exact) == 1 and tokens_match(exact[0]):
+                return exact[0], ""
+            return {}, "ambiguous or token-mismatched request ID"
     timed = []
     for r in recs:
         t = _rec_epoch(r.get("time"))
-        if t is not None and t_start - 2 <= t <= t_start + (wall_s or 0) + 30:
-            timed.append((t, r))
-    note = ""
-    if timed:
-        rec = max(timed, key=lambda x: x[0])[1]
-    else:
-        rec = recs[0]
-        note = "request record matched by newest-first fallback"
-    if completion_tokens is not None and rec.get("output_tokens") is not None:
-        try:
-            if int(rec["output_tokens"]) != int(completion_tokens):
-                note = (note + "; " if note else "") + \
-                    "record output_tokens %s != response %s" % (rec["output_tokens"], completion_tokens)
-        except (TypeError, ValueError):
-            pass
-    return rec, note
+        if t is not None and t_start - 1 <= t <= t_start + (wall_s or 0) + 2 and tokens_match(r):
+            timed.append(r)
+    if len(timed) == 1:
+        return timed[0], ""
+    return {}, "no unique timestamp/token match for engine metrics"
 
 
 # ---------------------------------------------------------------- text compare
@@ -563,6 +617,11 @@ class Sweep:
         self.tool = None
         self.tuned = False          # True once we changed GPU tuning
         self.restored = False
+        self.restore_ok = None
+        self.completed_steps = set()
+        self.failed_steps = {}
+        self.active_step = None
+        self.initial_gpu_state = {}
         self.strata = None
         self.hw = None
         self.peak_mv = args.peak_mv
@@ -599,7 +658,8 @@ class Sweep:
         lines.append("Undervolt sweep plan (session %s)" % self.session)
         lines.append("  mode: %s" % ("manual (you apply each setting)" if a.manual else "tool (simple-nvidia-undervolt)"))
         lines.append("  memory: +%d MHz (expect ~%d MHz effective under load)" % (a.mem_offset, self.mem_base_clock() + a.mem_offset))
-        lines.append("  power limit: must be %d W (never changed by this script)" % a.power_limit)
+        lines.append("  power limit: must be %s (never changed by this script)" %
+                     ("factory default, detected at runtime" if a.factory_baseline else "%d W" % a.power_limit))
         peak = self.peak_mv if self.peak_mv else 1081
         lines.append("  peak voltage reference: %s" % (
             "%d mV (parameter)" % self.peak_mv if self.peak_mv
@@ -616,7 +676,8 @@ class Sweep:
                 lines.append("  step %d%%: cap %d mV%s" % (p, mv, "" if self.peak_mv else " (if baseline peak is 1081 mV)"))
                 if not a.manual:
                     lines.append("      %s" % self.cmd_str(self.tune_cmd(mv, a.core_mhz or 1950)))
-        lines.append("  restore at end / on error: stock voltage, memory +%d kept" % a.mem_offset)
+        lines.append("  reference: " + self.reference_profile())
+        lines.append("  recovery: reset core curve and memory offset to zero; power limit unchanged")
         if a.recheck_baseline:
             lines.append("  step baseline-check: stock again at end (drift control - compare with baseline)")
         if not a.manual:
@@ -668,6 +729,202 @@ class Sweep:
                 "--mem-offset", str(self.a.mem_offset), "--no-persist"]
 
     # ---- GPU state
+    def reference_profile(self):
+        offset = 0 if getattr(self, "sweep", None) == "memory" else self.a.mem_offset
+        if self.a.factory_baseline:
+            return "factory-reference (reset requested; factory power limit required)"
+        return "stock-core; memory offset %+d MHz; configured power limit %s W" % (
+            offset, self.a.power_limit)
+
+    def prepare_gpu(self):
+        # Observable snapshot, not a recoverable arbitrary V/F curve.
+        vals = smi_query(["power.limit", "enforced.power.limit", "power.default_limit",
+                          "clocks.current.graphics", "clocks.current.memory"])
+        self.initial_gpu_state = dict(zip(
+            ["power_limit_w", "enforced_power_limit_w", "default_power_limit_w",
+             "current_core_mhz", "current_memory_mhz"], vals))
+        if self.a.factory_baseline:
+            if vals[2] is None:
+                raise StopSweep("Factory power limit unavailable; cannot verify factory reference")
+            self.a.power_limit = vals[2]
+        if self.a.factory_baseline:
+            self.log("Factory reference assumes existing external clock locks/tuning were cleared "
+                     "before the run; full curve readback is unavailable.")
+        self.log("reference profile: " + self.reference_profile())
+        self.log("initial observable GPU state: " + json.dumps(self.initial_gpu_state))
+        self.log("Recovery resets the core curve and memory offset to zero; power limit unchanged. "
+                 "A previously customised curve cannot be reconstructed.")
+
+    def record_failure(self, reason):
+        if self.active_step and self.active_step not in self.completed_steps:
+            self.failed_steps[self.active_step] = reason
+
+    def annotate_summary(self, rows):
+        """Retain raw measurements, but suppress invalid comparisons."""
+        lookup = {(r["step"], r["workload"], r["context_target"]): r for r in rows}
+        # Capture the unmodified deltas before clearing invalid rows in place.
+        drift_by_workload = {}
+        for r in rows:
+            if r["step"] == "baseline-check":
+                key = "prefill_change_pct" if r["kind"] == "prefill" else "decode_change_pct"
+                changes = [fnum(r.get(key))]
+                drift_by_workload[(r["workload"], r["context_target"])] = any(
+                    x is not None and abs(x) > 3.0 for x in changes)
+        for row in rows:
+            name = row["step"]
+            row["reference_profile"] = self.reference_profile()
+            row["configured_power_limit_w"] = self.a.power_limit
+            row["step_status"] = step_status(name, self.completed_steps, self.failed_steps,
+                                             self.a.skip_correctness)
+            if row["workload"] == "count" and row.get("task_completion") == "verified" \
+                    and row["step_status"] != "passed":
+                row["task_completion"] = "unverified"
+            row["recovery_status"] = "command-and-power-checked" if self.restore_ok is True else "failed-or-unverified"
+            if name in self.failed_steps:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), self.failed_steps[name]]))
+            baseline = lookup.get(("baseline", row["workload"], row["context_target"]))
+            baseline_ok = baseline is not None and step_status(
+                "baseline", self.completed_steps, self.failed_steps, self.a.skip_correctness) == "passed"
+            check = lookup.get(("baseline-check", row["workload"], row["context_target"]))
+            check_valid = (not self.a.recheck_baseline or
+                           (check is not None and "baseline-check" in self.completed_steps))
+            drift_bad = drift_by_workload.get((row["workload"], row["context_target"]), False)
+            if drift_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "baseline drift >3% for workload"]))
+            acceptance_bad = "acceptance-drift" in str(row.get("flags", ""))
+            # FIX 1: truncated realistic responses suppress misleading comparisons.
+            # A truncated baseline/recheck reference invalidates every candidate
+            # comparison for that workload; a truncated candidate only suppresses
+            # its own comparison.
+            trunc_bad = row.get("task_completion") == "truncated"
+            ref_trunc = any(ref is not None and ref.get("task_completion") == "truncated"
+                            for ref in (baseline, check))
+            if trunc_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "truncated realistic output"]))
+            if ref_trunc:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "truncated reference output"]))
+            other_incomplete = {"termination-unverified", "invalid-code"}
+            task_bad = row.get("task_completion") in other_incomplete
+            ref_task_bad = any(ref is not None and ref.get("task_completion") in other_incomplete
+                               for ref in (baseline, check))
+            if task_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), row["task_completion"]]))
+            if ref_task_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "incomplete or invalid reference output"]))
+            # Context comparisons require measured target agreement for every
+            # relevant step and reference. Missing/partial evidence is not a pass.
+            has_target = bool(str(row.get("context_target") or "").strip())
+            ctx_bad = has_target and str(row.get("context_mismatch", "")) != "0"
+            ref_ctx_bad = has_target and any(
+                ref is not None and str(ref.get("context_mismatch", "")) != "0"
+                for ref in (baseline, check))
+            if str(row.get("context_mismatch", "")) == "1":
+                row["flags"] = "; ".join(filter(None, [row.get("flags"),
+                                                       "context mismatch >10% vs target"]))
+            if ref_ctx_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "reference context mismatch or missing evidence"]))
+            # Explicit mixed cold/cached inputs or differing known cache states
+            # cannot support a like-for-like context comparison.
+            states = {ref.get("prefill_cache_state") for ref in (row, baseline, check) if ref is not None}
+            cache_bad = has_target and ("mixed" in states or {"cold", "cached"} <= states)
+            if cache_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "inconsistent context cache state"]))
+            valid = (self.restore_ok is True and row["step_status"] == "passed" and baseline_ok
+                     and check_valid and not drift_bad and not acceptance_bad
+                     and not trunc_bad and not ref_trunc and not task_bad and not ref_task_bad
+                     and not ctx_bad and not ref_ctx_bad and not cache_bad)
+            row["comparison_eligible"] = int(valid)
+            if valid and baseline and (row["decode_metrics_n"] != row["n"]
+                                       or baseline["decode_metrics_n"] != baseline["n"]):
+                row["decode_change_pct"] = ""
+                row["tpj_change_pct"] = ""
+            if not valid:
+                for key in ("decode_change_pct", "prefill_change_pct", "power_change_pct", "tpj_change_pct"):
+                    row[key] = ""
+
+    def add_request_summary(self, row, requests):
+        row["output_tokens_median"] = r1(median([fnum(r.get("output_tokens")) for r in requests]))
+        row["decode_metrics_n"] = sum(fnum(r.get("decode_tok_s")) is not None for r in requests)
+        for key in ("wall_s", "request_gpu_energy_j", "request_cpu_package_energy_j"):
+            vals = [fnum(r.get(key)) for r in requests]
+            vals = [v for v in vals if v is not None]
+            row[key + "_median"] = r1(median(vals), 3)
+            if key == "wall_s":
+                row["wall_s_min"] = r1(min(vals), 3) if vals else ""
+                row["wall_s_max"] = r1(max(vals), 3) if vals else ""
+            else:
+                row[key + "_n"] = len(vals)
+        self.summarise_task_and_context(row, requests)
+
+    def summarise_task_and_context(self, row, requests):
+        """FIX 1 + FIX 2 per-group reporting, shared by both entry points.
+
+        Missing token information stays unavailable (blank), never zero."""
+        # --- FIX 1: truncation counts, task-completion status, code syntax.
+        workload = requests[0]["workload"]
+        kind = requests[0].get("kind")
+        syntax = [fnum(r.get("code_syntax_ok")) for r in requests]
+        syntax = [v for v in syntax if v in (0, 1)]
+        row["code_syntax_pass"] = ("%d/%d" % (sum(syntax), len(syntax))) if syntax else ""
+        if workload in REALISTIC_WORKLOADS:
+            n_trunc = sum(r.get("finish_reason") == "length" or str(r.get("truncated")) == "1"
+                          for r in requests)
+            row["truncated_runs"] = "%d/%d" % (n_trunc, len(requests))
+            if n_trunc:
+                row["task_completion"] = "truncated"
+            elif not all(r.get("finish_reason") == "stop" for r in requests):
+                row["task_completion"] = "termination-unverified"
+            elif workload == "code" and 0 in syntax:
+                row["task_completion"] = "invalid-code"
+            else:
+                # Normal termination and syntax do not prove correctness.
+                row["task_completion"] = "completed-unverified"
+        elif workload == "count" or kind == "correctness":
+            key = "count_prefix_pass" if workload == "count" else "known_answer_pass"
+            checks = [fnum(r.get(key)) for r in requests]
+            row["task_completion"] = ("failed" if 0 in checks else
+                                      "verified" if all(v == 1 for v in checks) else "unverified")
+        elif kind == "prefill":
+            row["task_completion"] = "not-applicable"
+        else:
+            row["task_completion"] = ""
+        # --- FIX 2: actual prompt tokens, cold vs cached, target discrepancy.
+        ptoks = [fnum(r.get("prompt_tokens")) for r in requests]
+        ptoks = [v for v in ptoks if v is not None and v >= 0]
+        row["prompt_tokens_n"] = len(ptoks)
+        row["prompt_tokens_min"] = int(min(ptoks)) if ptoks else ""
+        row["prompt_tokens_median"] = r1(median(ptoks), 1) if ptoks else ""
+        row["prompt_tokens_max"] = int(max(ptoks)) if ptoks else ""
+        # Preserve integer CSV representation for integral medians.
+        if ptoks and float(median(ptoks)).is_integer():
+            row["prompt_tokens_median"] = int(median(ptoks))
+        read = [fnum(r.get("prompt_read")) for r in requests]
+        read = [v for v in read if v is not None and v >= 0]
+        row["prompt_read_median"] = r1(median(read), 1) if read else ""
+        reused = [fnum(r.get("reused")) for r in requests]
+        reused = [v for v in reused if v is not None and v >= 0]
+        row["prompt_reused_n"] = len(reused)
+        row["prompt_reused_max"] = int(max(reused)) if reused else ""
+        if 0 in reused and any(v > 0 for v in reused):
+            row["prefill_cache_state"] = "mixed"
+        elif len(reused) != len(requests):
+            row["prefill_cache_state"] = "unknown"
+        else:
+            row["prefill_cache_state"] = "cached" if max(reused) > 0 else "cold"
+        target = fnum(requests[0].get("context_target"))
+        if target and target > 0:
+            if ptoks:
+                row["context_diff_pct"] = r1((median(ptoks) - target) / target * 100.0, 1)
+                worst = max(abs(v - target) / target for v in ptoks)
+                if worst > CONTEXT_MISMATCH_TOLERANCE:
+                    row["context_mismatch"] = 1
+                elif len(ptoks) == len(requests):
+                    row["context_mismatch"] = 0
+            if len(ptoks) != len(requests):
+                row["flags"] = "; ".join(filter(None, [row.get("flags"),
+                                                       "prompt token counts unavailable (%d/%d measured)" %
+                                                       (len(ptoks), len(requests))]))
+
     def mem_base_clock(self):
         """Factory base memory clock (the tool's --mem-offset reference).
         Queried from the card instead of hardcoding the 3060's 7501 MHz."""
@@ -675,9 +932,13 @@ class Sweep:
             return float(self.a.mem_base)
         if getattr(self, "_mem_base", None) is None:
             try:
-                self._mem_base = smi_query(["clocks.max.memory"])[0] or 7501.0
+                self._mem_base = smi_query(["clocks.max.memory"])[0]
+                if not self._mem_base:
+                    raise StopSweep("memory base unavailable; supply --mem-base")
             except Exception:
-                self._mem_base = 7501.0
+                if not self.a.dry_run:
+                    raise StopSweep("memory base unavailable; supply --mem-base")
+                return 7501.0  # illustrative dry-run value only
         return self._mem_base
 
     def idle_check(self):
@@ -700,11 +961,11 @@ class Sweep:
     def check_power_limit(self, where):
         pl, enf = (smi_query(["power.limit", "enforced.power.limit"]) + [None, None])[:2]
         self.log("power limit (%s): set %s W, enforced %s W" % (where, pl, enf))
-        if pl is None or abs(pl - self.a.power_limit) > 0.6:
-            raise StopSweep("Power limit is %s W, expected %d W. Set it to %d W "
-                            "yourself (e.g. gpu-tune.py apply --pl <max>) and "
-                            "re-run. This script never changes the power limit."
-                            % (pl, self.a.power_limit, self.a.power_limit))
+        if (pl is None or abs(pl - self.a.power_limit) > 0.6
+                or enf is None or abs(enf - self.a.power_limit) > 0.6):
+            raise StopSweep("Configured/enforced power limits (%s/%s W) do not match expected %s W. "
+                            "Check GPU settings and rerun; the sweep never changes the power limit."
+                            % (pl, enf, self.a.power_limit))
 
     def apply_tool(self, cmd, what):
         self.log("%s: %s" % (what, self.cmd_str(cmd)))
@@ -719,6 +980,7 @@ class Sweep:
         time.sleep(self.a.settle)
 
     def manual_pause(self, text):
+        self.tuned = True
         print("\n>>> MANUAL STEP: " + text)
         print(">>> Press Enter when done, or type 'abort' to stop: ", end="", flush=True)
         ans = input().strip().lower()
@@ -726,26 +988,34 @@ class Sweep:
             raise StopSweep("aborted by user at manual step")
 
     def restore(self, reason):
-        if self.restored or not self.tuned:
-            return
+        if self.restored:
+            return bool(self.restore_ok)
+        if not self.tuned:
+            self.restored = True
+            self.restore_ok = True
+            return True
         self.restored = True
+        self.restore_ok = False
         try:
             if self.a.manual:
-                print("\n>>> RESTORE (%s): put the core voltage back to stock and keep "
-                      "memory +%d. Press Enter when done." % (reason, self.a.mem_offset))
-                try:
-                    input()
-                except Exception:
-                    pass
+                print("\n>>> RESTORE (%s): reset core curve and memory offset to zero; "
+                      "leave power limit unchanged. Type 'restored' when done." % reason)
+                if input().strip().lower() != "restored":
+                    raise StopSweep("manual recovery not confirmed")
             else:
-                cmd = self.restore_cmd()
+                cmd = [self.tool_name(), "--mem-offset", "0", "--no-persist"]
                 self.log("restore (%s): %s" % (reason, self.cmd_str(cmd)))
                 rc, out = run_cmd(cmd, timeout=120)
                 self.log("    restore exit %d: %s" % (rc, out.splitlines()[-1] if out else ""))
                 if rc != 0:
-                    self.log("    RESTORE FAILED - run the command above yourself as admin.")
+                    raise StopSweep("curve reset command failed")
+            self.check_power_limit("after restore")
+            self.restore_ok = True
+            self.log("Recovery: reset command/confirmation and power limit checked; "
+                     "full voltage-curve readback is not available.")
         except Exception as exc:
-            self.log("restore error: %s" % exc)
+            self.log("RESTORE FAILED: %s. Reset the GPU and verify settings before reuse." % exc)
+        return self.restore_ok
 
     # ---- verification under load
     def short_load(self, seconds):
@@ -780,20 +1050,38 @@ class Sweep:
                     err["e"] = exc
         th = threading.Thread(target=gen, daemon=True)
         th.start()
-        time.sleep(seconds)
-        holder["cancel"] = True
-        resp = holder.get("resp")
-        if resp is not None:
+        try:
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline and th.is_alive():
+                if sampler.error:
+                    break
+                temps = [fnum(r.get("temp_c")) for r in sampler.rows]
+                if any(t is not None and t >= self.a.max_gpu_temp for t in temps):
+                    break
+                time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+        finally:
+            holder["cancel"] = True
+            resp = holder.get("resp")
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            th.join(timeout=30)
             try:
-                resp.close()            # client disconnect -> server stops generating
-            except Exception:
-                pass
-        th.join(timeout=30)
-        time.sleep(2.0)
-        sampler.stop()
-        sampler.join(timeout=3)
+                time.sleep(2.0)
+            finally:
+                sampler.stop()
+                sampler.join(timeout=3)
         if "e" in err:
             raise StopSweep("verification generation failed: %s" % err["e"])
+        temps = [fnum(r.get("temp_c")) for r in sampler.rows]
+        if sampler.error or not any(t is not None for t in temps):
+            raise StopSweep("GPU temperature telemetry unavailable during verification")
+        if any(t is not None and t >= self.a.max_gpu_temp for t in temps):
+            raise StopSweep("GPU temperature threshold reached during verification")
+        if th.is_alive():
+            raise StopSweep("verification request did not stop; refusing to continue")
         return busy_rows(sampler.rows, self.a.busy_load, self.a.busy_clock)
 
     def verify_under_load(self, step_name, target_mv, clock_target):
@@ -816,6 +1104,8 @@ class Sweep:
         if not mem_ok:
             raise StopSweep("memory clock under load is not ~%d MHz (effective). "
                             "Is memory +%d applied?" % (expect, self.a.mem_offset))
+        if target_mv and not volt and self.a.strict_voltage:
+            raise StopSweep("strict voltage verification: sensor samples unavailable")
         if target_mv and volt:
             vmax = max(volt) * 1000
             if vmax > target_mv + self.a.volt_tol_mv:
@@ -834,7 +1124,9 @@ class Sweep:
                     "step_pct": step["pct"], "target_mv": step.get("mv") or "",
                     "core_target_mhz": r1(self.base_clock, 0), "workload": workload,
                     "kind": kind, "context_target": context_target or "",
-                    "run_index": run_index, "discarded": int(discarded)})
+                    "run_index": run_index, "discarded": int(discarded),
+                    "reference_profile": self.reference_profile(),
+                    "configured_power_limit_w": self.a.power_limit})
         sampler = Sampler(self.hw)
         sampler.start()
         t0 = time.time()
@@ -842,28 +1134,36 @@ class Sweep:
         text = ""
         try:
             resp = self.strata.chat(messages, max_tokens, self.a.seed, self.a.thinking)
-        except Exception as exc:
+        except BaseException as exc:
             sampler.stop()
+            sampler.join(timeout=3)
             row["error"] = "request failed: %s" % exc
             self.append_row(row)
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
             raise StopSweep("Strata request failed (%s/%s): %s" % (step["name"], workload, exc))
-        wall = time.monotonic() - m0
-        time.sleep(1.2)
-        sampler.stop()
-        sampler.join(timeout=3)
+        m1 = time.monotonic()
+        wall = m1 - m0
+        try:
+            time.sleep(1.2)
+        finally:
+            sampler.stop()
+            sampler.join(timeout=3)
         choice = (resp.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         text, reasoning = answer_text(msg)
         usage = resp.get("usage") or {}
         try:
             rec, note = request_record(self.strata.metrics(), t0, wall,
-                                       usage.get("completion_tokens"))
+                                       usage.get("completion_tokens"), resp.get("id"))
             if note:
-                row["flags"] = note
+                row["flags"] = note + "; engine metrics excluded"
+                rec = {}
         except Exception as exc:
             rec = {}
             row["flags"] = "metrics unavailable: %s" % exc
-        busy = busy_rows(sampler.rows, self.a.busy_load, self.a.busy_clock)
+        busy = busy_rows([r for r in sampler.rows if m0 <= r["monotonic_s"] <= m1],
+                         self.a.busy_load, self.a.busy_clock)
         s = summarize_busy(busy)
         ptok = rec.get("prompt_tokens", usage.get("prompt_tokens"))
         otok = rec.get("output_tokens", usage.get("completion_tokens"))
@@ -876,19 +1176,38 @@ class Sweep:
             "reused": rec.get("reused", ""), "prompt_read": rec.get("prompt_read", ""),
             "prompt_ms": rec.get("prompt_ms", ""), "prefill_tok_s": r1(prefill),
             "decode_ms": rec.get("decode_ms", ""), "decode_tok_s": rec.get("decode_tok_s", ""),
-            "wall_s": r1(wall),
+            "wall_s": r1(wall, 3),
             "drafts_accepted": rec.get("drafts_accepted", ""),
             "drafts_offered": rec.get("drafts_offered", ""),
             "draft_accept_rate": r1(da / do, 4) if (da is not None and do) else "",
             "hit_rate": rec.get("hit_rate", ""), "pcie_share": rec.get("pcie_share", ""),
             "finish_reason": choice.get("finish_reason", ""),
             "reasoning_chars": len(reasoning),
+            # FIX 1: truncation flag for realistic workloads only. Counting runs
+            # and 1-token prefill intentionally hit the token limit; those are
+            # not incomplete tasks, so the flag stays blank for them.
+            "truncated": (int(choice.get("finish_reason") == "length")
+                          if workload in REALISTIC_WORKLOADS and choice.get("finish_reason") in ("stop", "length")
+                          else ""),
+            "reference_profile": self.reference_profile(),
+            "configured_power_limit_w": self.a.power_limit,
+            "request_telemetry_samples": sum(m0 <= r["monotonic_s"] <= m1 for r in sampler.rows),
         })
+        if row["truncated"] == 1:
+            row["flags"] = "; ".join(filter(None, [row.get("flags"), "truncated realistic output"]))
+            self.log("WARNING: %s response reached the token limit (truncated at %s tokens)"
+                     % (workload, otok))
+        # Static check only; accept a single complete Markdown Python fence.
+        if workload == "code" and text.strip():
+            row["code_syntax_ok"] = int(generated_python_syntax_ok(text))
+        row["request_gpu_energy_j"] = r1(estimate_energy(sampler.rows, m0, m1, "power_w"), 3)
+        row["request_cpu_package_energy_j"] = r1(estimate_energy(sampler.rows, m0, m1, "cpu_pkg_power_w"), 3)
+
         for k, v in s.items():
             if k in row:
                 row[k] = r1(v, 3 if "voltage" in k or k.endswith("_frac") else 1)
         if s.get("mem_clock_real_median_mhz"):
-            row["mem_clock_eff_median_mhz"] = r1(s["mem_clock_real_median_mhz"] * 4, 0)
+            row["mem_clock_eff_median_mhz"] = r1(s["mem_clock_real_median_mhz"] * self.a.mem_clock_factor, 0)
         dec_ms = fnum(rec.get("decode_ms"))
         if kind == "decode" and s.get("power_avg_w") and dec_ms and fnum(otok):
             row["decode_tokens_per_joule"] = r1(fnum(otok) / (s["power_avg_w"] * dec_ms / 1000.0), 3)
@@ -904,11 +1223,22 @@ class Sweep:
         tf.parent.mkdir(parents=True, exist_ok=True)
         with open(tf, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["epoch_s"] + HW_COLS + CPU_COLS)
+            w.writerow(["epoch_s", "seconds_from_request_start", "in_request"] + HW_COLS + CPU_COLS)
             for r in sampler.rows:
-                w.writerow([r1(r["t"], 3)] + [r.get(c) if r.get(c) is not None else ""
+                w.writerow([r1(r["t"], 3), r1(r["monotonic_s"] - m0, 3),
+                            int(m0 <= r["monotonic_s"] <= m1)] + [r.get(c) if r.get(c) is not None else ""
                                              for c in HW_COLS + CPU_COLS])
         row["telemetry_file"] = str(tf)
+        temps = [fnum(r.get("temp_c")) for r in sampler.rows]
+        temps = [t for t in temps if t is not None]
+        if sampler.error or not temps:
+            row["error"] = "GPU temperature telemetry unavailable during request"
+            self.append_row(row)
+            raise StopSweep(row["error"])
+        if max(temps) >= self.a.max_gpu_temp:
+            row["error"] = "GPU temperature threshold reached during request"
+            self.append_row(row)
+            raise StopSweep(row["error"])
         return row, text
 
     def append_row(self, row):
@@ -965,10 +1295,43 @@ class Sweep:
         nonce = uuid.uuid4().hex
         return nonce + "\n" + body + tail
 
+    def check_count(self, row, text):
+        ok = count_prefix_ok(text, row.get("finish_reason"))
+        row["count_prefix_pass"] = int(ok)
+        if not ok:
+            row["flags"] = "; ".join(filter(None, [row.get("flags"), "invalid counting sequence"]))
+        return ok
+
+    def check_qa(self, step, is_baseline):
+        if self.a.skip_correctness:
+            return
+        failures = []
+        for q in KNOWN_ANSWERS:
+            row, text = self.do_request(step, [{"role": "user", "content": q["prompt"]}],
+                                        self.a.qa_tokens, q["id"], "correctness", None, 1, False)
+            ok = check_known(q["kind"], q["expected"], text)
+            row["known_answer_pass"] = int(bool(ok))
+            key = (q["id"], None)
+            if is_baseline:
+                self.baseline_outputs[key] = text
+            base = self.baseline_outputs.get(key)
+            if base is not None:
+                row["similarity_vs_baseline"] = r1(similarity(text, base), 4)
+                row["exact_vs_baseline"] = int(text == base)
+            if not ok:
+                failures.append(q["id"])
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "known answer mismatch"]))
+            self.append_row(row)
+            self.log("%s %s: %s | answer %r" % (step["name"], q["id"], "PASS" if ok else "MISMATCH", text[:60]))
+        if failures:
+            raise StopSweep("known-answer failure: %s; configuration invalid (not proof of hardware fault)"
+                            % ", ".join(failures))
+
     # ---- a step
     def run_step(self, step, is_baseline):
         a = self.a
         name = step["name"]
+        self.active_step = name
         self.log("=== step %s ===" % name)
         if a.manual:
             if is_baseline:
@@ -986,7 +1349,7 @@ class Sweep:
                                 "apply %s: %d mV @ %d MHz" % (name, step["mv"], int(self.base_clock)))
         self.check_power_limit(name)
         v = self.verify_under_load(name, None if is_baseline else step["mv"], self.base_clock)
-        if is_baseline:
+        if is_baseline and name == "baseline":
             if self.peak_mv is None:
                 if v["volt_max"] is None:
                     raise StopSweep("could not measure core voltage in baseline; pass --peak-mv")
@@ -997,6 +1360,7 @@ class Sweep:
                 self.log("baseline under-load median core clock: %d MHz (used as --mhz target)" % self.base_clock)
             self.compute_step_mv()
 
+        self.check_qa(step, name == "baseline")
         # warmup (discarded)
         for w in range(a.warmups):
             row, text = self.do_request(step, self.count_messages(), min(a.count_tokens, 1500),
@@ -1010,17 +1374,20 @@ class Sweep:
             row, text = self.do_request(step, messages, max_tokens, workload, kind, ctx, idx, False)
             key = (workload, ctx)
             if kind == "decode" and workload in ("count", "prose", "code", "longctx_decode"):
-                if is_baseline and idx == 1:
+                if name == "baseline" and idx == 1:
                     self.baseline_outputs[key] = text
                 base = self.baseline_outputs.get(key)
                 if base is not None:
-                    sim = similarity(text, base)
+                    sim = (1.0 if text == base else None) if workload == "count" else similarity(text, base)
                     row["similarity_vs_baseline"] = r1(sim, 4)
                     row["exact_vs_baseline"] = int(text == base)
+            count_ok = self.check_count(row, text) if workload == "count" else True
             flags = self.plausibility(row, text, kind)
             if flags:
                 row["flags"] = "; ".join([x for x in [row["flags"]] + flags if x])
             self.append_row(row)
+            if not count_ok:
+                raise StopSweep("invalid counting sequence in " + name)
             self.log("%s %s%s run %d: decode %s tok/s | prefill %s | power %s W | %s V | clk %s | drafts %s/%s | sim %s%s"
                      % (name, workload, ("@" + str(ctx)) if ctx else "", idx, row["decode_tok_s"],
                         row["prefill_tok_s"], row["power_avg_w"], row["voltage_avg_v"],
@@ -1029,15 +1396,6 @@ class Sweep:
             hard = [f for f in flags if f.startswith("implausible") or f == "empty output"]
             if hard:
                 raise StopSweep("implausible output in %s/%s: %s" % (name, workload, "; ".join(hard)))
-            # Long-context prose is intrinsically noisy (stock temp-0 runs land
-            # at 0.2-0.5 similarity), so it gets a lower abort threshold than
-            # the structured count/prose/code workloads.
-            sim_thr = a.abort_similarity_long if workload == "longctx_decode" else a.abort_similarity
-            if kind == "decode" and row["similarity_vs_baseline"] != "" and \
-                    fnum(row["similarity_vs_baseline"]) is not None and \
-                    fnum(row["similarity_vs_baseline"]) < sim_thr:
-                raise StopSweep("output diverged strongly from baseline (similarity %s < %s) in %s/%s - "
-                                "possible instability" % (row["similarity_vs_baseline"], sim_thr, name, workload))
             return row
 
         for i in range(1, a.runs + 1):
@@ -1047,22 +1405,6 @@ class Sweep:
                 measured([{"role": "user", "content": PROSE_PROMPT}], a.realistic_tokens, "prose", "decode", None, i)
             for i in range(1, a.realistic_runs + 1):
                 measured([{"role": "user", "content": CODE_PROMPT}], a.realistic_tokens, "code", "decode", None, i)
-        if not a.skip_correctness:
-            for q in KNOWN_ANSWERS:
-                row, text = self.do_request(step, [{"role": "user", "content": q["prompt"]}],
-                                            a.qa_tokens, q["id"], "correctness", None, 1, False)
-                ok = check_known(q["kind"], q["expected"], text)
-                row["known_answer_pass"] = int(bool(ok))
-                if is_baseline:
-                    self.baseline_outputs[(q["id"], None)] = text
-                base = self.baseline_outputs.get((q["id"], None))
-                if base is not None:
-                    row["similarity_vs_baseline"] = r1(similarity(text, base), 4)
-                    row["exact_vs_baseline"] = int(text == base)
-                if not ok:
-                    row["flags"] = "known answer mismatch"
-                self.append_row(row)
-                self.log("%s %s: %s | answer %r" % (name, q["id"], "PASS" if ok else "MISMATCH", text[:60]))
         if not a.skip_long:
             for ctx in self.build_contexts():
                 for i in range(1, a.long_runs + 1):
@@ -1071,6 +1413,8 @@ class Sweep:
                 for i in range(1, a.long_runs + 1):
                     measured([{"role": "user", "content": self.long_text(ctx, LONG_TASK)}],
                              a.long_decode_tokens, "longctx_decode", "decode", ctx, i)
+
+        self.completed_steps.add(name)
 
     def compute_step_mv(self):
         self.steps = [{"name": "baseline", "pct": 0, "mv": None}]
@@ -1098,6 +1442,7 @@ class Sweep:
                   "voltage_avg_v", "clock_median_mhz", "effective_clock_avg_mhz",
                   "temp_max_c", "hotspot_max_c", "pl_power_frac", "pl_thermal_frac",
                   "draft_accept_rate", "similarity_min", "known_answer_pass", "flags"]
+        fields += SUMMARY_FIELDS
         base = {}
         base_acc = {}
         out_rows = []
@@ -1148,6 +1493,7 @@ class Sweep:
                 for k in ("decode_tok_s_median", "decode_tok_s_min", "decode_tok_s_max",
                           "decode_change_pct", "prefill_tok_s_median", "prefill_change_pct"):
                     row[k] = ""
+            self.add_request_summary(row, rs)
             out_rows.append(row)
         for row in out_rows:
             rate = fnum(row.get("draft_accept_rate"))
@@ -1162,6 +1508,7 @@ class Sweep:
                 if ch is not None and abs(ch) > 3.0:
                     self.log("DRIFT WARNING: count baseline-check decode is %+.1f%% from baseline - "
                              "session may be drift-contaminated; treat the deltas with care" % ch)
+        self.annotate_summary(out_rows)
         path = self.out / "undervolt_summary.csv"
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fields)
@@ -1170,6 +1517,8 @@ class Sweep:
                 w.writerow({k: r.get(k, "") for k in fields})
         lines = ["Undervolt sweep summary (session %s)" % self.session,
                  "peak voltage reference: %s mV (%s); core clock target: %s MHz" % (self.peak_mv, self.peak_source, self.base_clock),
+                 "reference: " + self.reference_profile(),
+                 "Invalid/unverified rows retain diagnostics only; see CSV step_status and comparison_eligible.",
                  "changes are vs the baseline step for the same workload and context", ""]
         hdr = "%-9s %-16s %-7s %3s %8s %7s %8s %7s %7s %7s %7s %6s %6s %6s %s" % (
             "step", "workload", "ctx", "n", "decode", "d%", "prefill", "p%", "W avg", "W peak", "tok/J", "sim", "tmax", "hot", "known")
@@ -1180,6 +1529,28 @@ class Sweep:
                 r.get("decode_change_pct", ""), r["prefill_tok_s_median"], r.get("prefill_change_pct", ""),
                 r["power_avg_w"], r["power_peak_w"], r["decode_tokens_per_joule"], r["similarity_min"],
                 r["temp_max_c"], r["hotspot_max_c"], r["known_answer_pass"]))
+        trunc = [r for r in out_rows if r.get("task_completion") == "truncated"]
+        if trunc:
+            lines.append("")
+            lines.append("TRUNCATED realistic responses (token limit reached — task not completed;")
+            lines.append("comparisons suppressed, raw timings/energies preserved):")
+            for r in trunc:
+                lines.append("  %-9s %-16s truncated %s runs" % (
+                    r["step"], r["workload"], r.get("truncated_runs", "?")))
+        ctx_rows = [r for r in out_rows if str(r["context_target"]).strip()]
+        if ctx_rows:
+            lines.append("")
+            lines.append("context report — context_target is the ESTIMATED request (~3.3 chars/token,")
+            lines.append("not a tokenizer measurement); actual prompt tokens come from API usage:")
+            for r in ctx_rows:
+                lines.append("  %-16s %-9s target %s | actual prompt tokens min/med/max %s/%s/%s"
+                             " | diff %s%% | mismatch(>10%%) %s | cache %s | reused max %s | prompt evidence %s/%s | new tokens median %s | eligible %s"
+                             % (r["step"], r["workload"], r["context_target"],
+                                r.get("prompt_tokens_min", ""), r.get("prompt_tokens_median", ""),
+                                r.get("prompt_tokens_max", ""), r.get("context_diff_pct", ""),
+                                r.get("context_mismatch", ""), r.get("prefill_cache_state", ""),
+                                r.get("prompt_reused_max", ""), r.get("prompt_tokens_n", ""), r["n"],
+                                r.get("prompt_read_median", ""), r.get("comparison_eligible", "")))
         txt = "\n".join(lines) + "\n"
         (self.out / "undervolt_summary.txt").write_text(txt, encoding="utf-8")
         print("\n" + txt)
@@ -1199,13 +1570,14 @@ class Sweep:
             print("  - MSI Afterburner running: %s" % ("YES - close it or expect it to fight the tool" if process_running("MSIAfterburner.exe") else "no"))
             try:
                 pl = smi_query(["power.limit"])[0]
-                print("  - power limit now: %s W (need %d W)" % (pl, a.power_limit))
+                print("  - power limit now: %s W (need %s)" %
+                      (pl, "factory default" if a.factory_baseline else "%d W" % a.power_limit))
             except Exception as exc:
                 print("  - power limit: could not read (%s)" % exc)
             try:
                 import hwinfo_reader
                 probe = Sampler(hwinfo_reader)
-                missing = probe.resolve()
+                missing = probe.resolve(a.hwinfo_gpu_group)
                 print("  - HWiNFO sensors missing: %s" % (", ".join(missing) if missing else "none"))
             except BaseException as exc:
                 print("  - HWiNFO: %s" % exc)
@@ -1226,15 +1598,22 @@ class Sweep:
             if not a.manual and not a.allow_afterburner:
                 print("Stopping. Close MSI Afterburner, or re-run with --allow-afterburner, or use --manual.")
                 return 2
+        self.prepare_gpu()
         self.check_power_limit("start")
         import hwinfo_reader
         self.hw = hwinfo_reader
         probe = Sampler(self.hw)
-        missing = probe.resolve()
+        missing = probe.resolve(a.hwinfo_gpu_group)
         if missing:
             self.log("WARNING: HWiNFO sensors not found: %s" % ", ".join(missing))
+            if "temp_c" in missing:
+                raise StopSweep("GPU core temperature sensor required for thermal protection")
             if "voltage_v" in missing and self.peak_mv is None:
                 raise StopSweep("GPU core voltage sensor not found and no --peak-mv given")
+        initial_reading = probe.sample_once()
+        temp = fnum(initial_reading.get("temp_c")) if initial_reading else None
+        if temp is None or temp >= a.max_gpu_temp:
+            raise StopSweep("GPU temperature missing or above threshold before tuning")
         self.sampler_template = probe
         self.strata = Strata(a.model, a.api_url, a.api_key)
         Sampler.mapping_template = dict(probe.mapping)
@@ -1263,18 +1642,23 @@ class Sweep:
                 self.run_step(st, st["pct"] == 0)
         except KeyboardInterrupt:
             status = "interrupted (Ctrl+C)"
+            self.record_failure(status)
             self.log(status)
         except StopSweep as exc:
             status = "stopped: %s" % exc
+            self.record_failure(status)
             self.log("STOP: %s" % exc)
         except Exception as exc:
             status = "crashed: %r" % exc
+            self.record_failure(status)
             self.log("CRASH: %r" % exc)
         finally:
-            self.restore(status)
+            if not self.restore(status):
+                status = "recovery failed"
         try:
             self.write_summary()
         except Exception as exc:
+            status = "summary failed"
             self.log("summary failed: %s" % exc)
         self.log("=== %s === results: %s" % (status, self.out))
         return 0 if status == "completed" else 1
@@ -1301,7 +1685,8 @@ def parse_args(argv=None):
     p.add_argument("--long-runs", type=int, default=1, help="long-context runs per length per step")
     p.add_argument("--warmups", type=int, default=1)
     p.add_argument("--count-tokens", type=int, default=6000)
-    p.add_argument("--realistic-tokens", type=int, default=700)
+    p.add_argument("--realistic-tokens", type=int, default=2000,
+                   help="output allowance for prose/code workloads (default 2000; raise only with owner approval if 2000 still truncates)")
     p.add_argument("--qa-tokens", type=int, default=1500)
     p.add_argument("--long-decode-tokens", type=int, default=1500, help="decode length after a long context (longer averages out draft-acceptance luck)")
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 16384, 32768])
@@ -1320,13 +1705,39 @@ def parse_args(argv=None):
     p.add_argument("--busy-clock", type=float, default=1800.0, help="min core clock MHz to count a sample as busy (lower this on slower cards)")
     p.add_argument("--min-decode", type=float, default=20.0)
     p.add_argument("--max-decode", type=float, default=400.0)
-    p.add_argument("--abort-similarity", type=float, default=0.5, help="abort threshold for count/prose/code similarity")
-    p.add_argument("--abort-similarity-long", type=float, default=0.2, help="abort threshold for longctx_decode (noisier; stock temp-0 lands 0.2-0.5)")
+    p.add_argument("--abort-similarity", type=float, default=0.5, help="legacy option; count uses exact prefix validation, prose/code similarity is diagnostic only")
+    p.add_argument("--abort-similarity-long", type=float, default=0.2, help="legacy option; long-context similarity is diagnostic only")
     p.add_argument("--no-idle-check", action="store_true", help="skip the pre-run GPU-busy warning")
     p.add_argument("--recheck-baseline", action="store_true",
                    help="re-measure stock at the end (A/B/A); warns if the final baseline drifts")
     p.add_argument("--outdir", default=str(REPORTS))
-    return p.parse_args(argv)
+    add_reliability_args(p)
+    return validate_args(p, p.parse_args(argv))
+
+
+def add_reliability_args(parser):
+    parser.add_argument("--factory-baseline", action="store_true",
+                        help="zero reference memory offset and require the card's factory power limit")
+    parser.add_argument("--max-gpu-temp", type=float, default=85.0,
+                        help="stop after a request if sampled GPU core temp reaches this threshold (not a live cutoff)")
+    parser.add_argument("--hwinfo-gpu-group", default=None,
+                        help="exact HWiNFO NVIDIA GPU sensor group if automatic selection is ambiguous")
+
+
+def validate_args(parser, args):
+    if args.factory_baseline:
+        args.mem_offset = 0
+    if not 0 < args.max_gpu_temp <= 100:
+        parser.error("--max-gpu-temp must be between 0 and 100 C")
+    if args.runs < 1 or args.warmups < 0 or args.realistic_runs < 1 or args.long_runs < 1:
+        parser.error("run counts must be positive (warmups may be zero)")
+    if any(not 0 < abs(pct) < 100 for pct in args.steps) or len(set(map(abs, args.steps))) != len(args.steps):
+        parser.error("--steps must contain unique nonzero percentages smaller than 100")
+    if args.mem_clock_factor <= 0 or args.verify_seconds <= 0 or args.settle < 0:
+        parser.error("memory clock factor and verification duration must be positive; settle nonnegative")
+    if any(v <= 0 for v in (args.count_tokens, args.realistic_tokens, args.qa_tokens, args.long_decode_tokens)):
+        parser.error("token limits must be positive")
+    return args
 
 
 def main(argv=None):
@@ -1344,6 +1755,10 @@ def main(argv=None):
         pass
     try:
         return sw.run()
+    except StopSweep as exc:
+        sw.restore("preflight failed")
+        sw.log("STOP: %s" % exc)
+        return 2
     except BaseException as exc:  # last-resort restore
         sw.restore("unhandled %r" % exc)
         raise
