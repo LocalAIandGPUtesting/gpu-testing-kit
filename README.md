@@ -15,11 +15,13 @@ outcome, not requirements.
 | `scripts/undervolt_sweep.py` + `UNDERVOLT.md` | The main tool: baseline measurement, voltage/clock steps, correctness gates, long-context tests, CSV summary |
 | `scripts/bench-strata.ps1` | 24k-token benchmark harness against the local Strata API (runs + warm/cold timing passes, optional HWiNFO telemetry) |
 | `scripts/hwinfo-bench-collect.py` | HWiNFO64 telemetry collector (1 Hz CSV; writes at the end — the file appearing late is normal) |
+| `scripts/hwinfo_reader.py` | HWiNFO sensor-name resolution used by `undervolt_sweep.py` (imported at runtime — must sit next to it) |
 | `scripts/analyze-load.py` | Working-time stats from a telemetry CSV (`analyze-load.py <csv> --load 80`) |
 | `scripts/make-power-chart.py` | Power/temp/clock chart (`make-power-chart.py <csv> <out.html>`, positional args only) |
 | `scripts/gpu-tune.py` | NVML power-limit + clock status/apply (`gpu-tune.py apply --pl 187`) |
 | `scripts/gpu-tune.bat` | Logon re-application template (edit the paths to your machine) |
 | `scripts/analyze_bench.py`, `ANALYZER.md`, `sustained_inference_test.py` | Longer-run analysis and sustained-inference testing |
+| `scripts/bench_suite.py` | Step-order control wrapping the undervolt/memory/core sweeps — `--order interleaved` gives A/B/A/B (seeded, `order_index` recorded per row) |
 | `prompts/` | The benchmark prompts used for every number in this kit |
 | `examples/` | One complete real session: telemetry CSVs, logs, sweep summaries, charts, notes |
 
@@ -69,6 +71,28 @@ outcome, not requirements.
   declined; just retry.
 - **Telemetry CSVs flush at the end** of a collection window. "File not on disk yet"
   is not a failure — check the collector process instead.
+
+## Statistics & honesty (built in after an external code review)
+
+- **Speed comes from the count workload.** `--runs` defaults to 3 — keep it (or raise
+  it) on the trustworthy signal. Known-answer QA is correctness-only in the summary:
+  its speed columns are blanked, because a 10-token answer's tok/s is noise.
+- **Watch draft acceptance.** Any decode row whose acceptance differs from baseline by
+  more than ~3 points is flagged `acceptance-drift vs baseline` — treat that row's
+  speed delta with suspicion. For meaningful long-context decode, raise
+  `--long-decode-tokens` (400 → 1500+) so acceptance averages out.
+- **Drift control: `--recheck-baseline`.** Re-measures stock at the end (A/B/A). If the
+  final baseline differs from the first by more than ~3%, the log carries a
+  `DRIFT WARNING` — the session is contaminated and the deltas need care.
+- **Interleave instead of blocks.** Block ordering lets temperature drift ride along
+  with the tuning effect. `bench_suite.py --order interleaved` alternates steps
+  (lowest/highest/2nd-lowest/…) with a seeded, recorded order.
+- **Read the spread, not just the median.** Summaries carry `decode_tok_s_min` and
+  `decode_tok_s_max` per step so you can see overlap yourself.
+- **The bench harness is self-describing.** `bench-strata.ps1` stamps GPU state
+  (driver, power limit, clocks, temp) into `telemetry/gpu-state_*.txt`, samples 5 s
+  of GPU idle first and warns if something else is using the card, and auto-extends
+  the telemetry window when `-TeleDuration` would truncate the run.
 
 ## Before you reuse: machine-specific paths
 

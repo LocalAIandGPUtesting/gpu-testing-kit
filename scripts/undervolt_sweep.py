@@ -590,6 +590,8 @@ class Sweep:
                 if not a.manual:
                     lines.append("      %s" % self.cmd_str(self.tune_cmd(mv, a.core_mhz or 1950)))
         lines.append("  restore at end / on error: stock voltage, memory +%d kept" % a.mem_offset)
+        if a.recheck_baseline:
+            lines.append("  step baseline-check: stock again at end (drift control - compare with baseline)")
         if not a.manual:
             lines.append("      %s" % self.cmd_str(self.restore_cmd()))
         ctxs = self.build_contexts()
@@ -604,7 +606,7 @@ class Sweep:
             lines.append("    longctx_prefill (cold, random prefix) at %s x %d" % (ctxs, a.long_runs))
             lines.append("    longctx_decode  (decode after that context, max %d tokens) x %d" % (a.long_decode_tokens, a.long_runs))
         lines.append("  thinking: %s; temperature 0; seed %d" % ("kept as server default" if a.thinking else "requested off", a.seed))
-        lines.append("  estimated runtime: %s" % self.estimate(len(pcts), ctxs))
+        lines.append("  estimated runtime: %s" % self.estimate(len(pcts) + (1 if a.recheck_baseline else 0), ctxs))
         lines.append("  output folder: %s" % self.out)
         return lines
 
@@ -1011,6 +1013,8 @@ class Sweep:
             p = -abs(p)
             mv = int(round(self.peak_mv * (1 + p / 100.0)))
             self.steps.append({"name": "uv%d" % abs(p), "pct": p, "mv": mv})
+        if self.a.recheck_baseline:
+            self.steps.append({"name": "baseline-check", "pct": 0, "mv": None})
         self.log("steps: " + ", ".join("%s%s" % (s["name"], (" (%d mV)" % s["mv"]) if s["mv"] else "")
                                        for s in self.steps))
 
@@ -1022,17 +1026,20 @@ class Sweep:
                 continue
             groups.setdefault((r["step"], r["workload"], str(r["context_target"])), []).append(r)
         fields = ["step", "step_pct", "target_mv", "workload", "kind", "context_target", "n",
-                  "decode_tok_s_median", "decode_change_pct", "prefill_tok_s_median",
+                  "decode_tok_s_median", "decode_tok_s_min", "decode_tok_s_max", "decode_change_pct",
+                  "prefill_tok_s_median",
                   "prefill_change_pct", "power_avg_w", "power_peak_w", "power_change_pct",
                   "nvvdd_avg_w", "decode_tokens_per_joule", "tpj_change_pct",
                   "voltage_avg_v", "clock_median_mhz", "effective_clock_avg_mhz",
                   "temp_max_c", "hotspot_max_c", "pl_power_frac", "pl_thermal_frac",
                   "draft_accept_rate", "similarity_min", "known_answer_pass", "flags"]
         base = {}
+        base_acc = None
         out_rows = []
         order = [s["name"] for s in self.steps]
         for (step, wl, ctx), rs in sorted(groups.items(), key=lambda kv: (order.index(kv[0][0]) if kv[0][0] in order else 99, kv[0][1], kv[0][2])):
             dec = median([fnum(r["decode_tok_s"]) for r in rs])
+            decs = [fnum(r["decode_tok_s"]) for r in rs if fnum(r["decode_tok_s"]) is not None]
             pre = median([fnum(r["prefill_tok_s"]) for r in rs])
             pw = mean([fnum(r["power_avg_w"]) for r in rs])
             tpj = median([fnum(r["decode_tokens_per_joule"]) for r in rs])
@@ -1041,7 +1048,10 @@ class Sweep:
             row = {
                 "step": step, "step_pct": rs[0]["step_pct"], "target_mv": rs[0]["target_mv"],
                 "workload": wl, "kind": rs[0]["kind"], "context_target": ctx, "n": len(rs),
-                "decode_tok_s_median": r1(dec), "prefill_tok_s_median": r1(pre),
+                "decode_tok_s_median": r1(dec),
+                "decode_tok_s_min": r1(min(decs)) if decs else "",
+                "decode_tok_s_max": r1(max(decs)) if decs else "",
+                "prefill_tok_s_median": r1(pre),
                 "power_avg_w": r1(pw), "power_peak_w": r1(max([fnum(r["power_peak_w"]) for r in rs if fnum(r["power_peak_w"]) is not None], default=None)),
                 "nvvdd_avg_w": r1(mean([fnum(r["nvvdd_avg_w"]) for r in rs])),
                 "decode_tokens_per_joule": r1(tpj, 3),
@@ -1059,13 +1069,32 @@ class Sweep:
             }
             if step == "baseline":
                 base[(wl, ctx)] = (dec, pre, pw, tpj)
+                accs = [fnum(r["draft_accept_rate"]) for r in rs if fnum(r["draft_accept_rate"]) is not None]
+                if accs:
+                    base_acc = mean(accs)
             b = base.get((wl, ctx))
             if b:
                 row["decode_change_pct"] = r1(pct_change(dec, b[0]))
                 row["prefill_change_pct"] = r1(pct_change(pre, b[1]))
                 row["power_change_pct"] = r1(pct_change(pw, b[2]))
                 row["tpj_change_pct"] = r1(pct_change(tpj, b[3]))
+            if rs[0]["kind"] == "correctness":
+                # short known-answer runs: speed figures are noise, not signal
+                for k in ("decode_tok_s_median", "decode_tok_s_min", "decode_tok_s_max",
+                          "decode_change_pct", "prefill_tok_s_median", "prefill_change_pct"):
+                    row[k] = ""
             out_rows.append(row)
+        if base_acc is not None:
+            for row in out_rows:
+                rate = fnum(row.get("draft_accept_rate"))
+                if rate is not None and row.get("kind") == "decode" and abs(rate - base_acc) > 0.03:
+                    row["flags"] = "; ".join([x for x in [row["flags"], "acceptance-drift vs baseline"] if x])
+        for row in out_rows:
+            if row["step"] == "baseline-check":
+                ch = fnum(row.get("decode_change_pct"))
+                if ch is not None and abs(ch) > 3.0:
+                    self.log("DRIFT WARNING: %s baseline-check decode is %+.1f%% from baseline - "
+                             "session may be drift-contaminated; treat the deltas with care" % (row["workload"], ch))
         path = self.out / "undervolt_summary.csv"
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fields)
@@ -1154,7 +1183,7 @@ class Sweep:
             baseline = {"name": "baseline", "pct": 0, "mv": None}
             self.run_step(baseline, True)
             for st in self.steps[1:]:
-                self.run_step(st, False)
+                self.run_step(st, st["pct"] == 0)
         except KeyboardInterrupt:
             status = "interrupted (Ctrl+C)"
             self.log(status)
@@ -1210,6 +1239,8 @@ def parse_args(argv=None):
     p.add_argument("--min-decode", type=float, default=20.0)
     p.add_argument("--max-decode", type=float, default=400.0)
     p.add_argument("--abort-similarity", type=float, default=0.5)
+    p.add_argument("--recheck-baseline", action="store_true",
+                   help="re-measure stock at the end (A/B/A); warns if the final baseline drifts")
     p.add_argument("--outdir", default=str(REPORTS))
     return p.parse_args(argv)
 

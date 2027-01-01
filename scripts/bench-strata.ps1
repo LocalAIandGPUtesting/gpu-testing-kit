@@ -37,6 +37,25 @@ Write-Host "API:     $apiUrl"
 Write-Host "Model:   $modelId"
 Write-Host "Max tok: $MaxTokens per run, $Runs run(s)`n"
 
+# --- GPU state stamp + pre-run idle check (makes logs self-describing) -------
+$teleDir0 = Join-Path $PSScriptRoot "telemetry"
+if (-not (Test-Path $teleDir0)) { New-Item -ItemType Directory $teleDir0 | Out-Null }
+try {
+    $gpuQuery = "name,driver_version,power.limit,enforced.power.limit,clocks.gr,clocks.mem,temperature.gpu"
+    $gpuState = (nvidia-smi --query-gpu=$gpuQuery --format=csv,noheader | Out-String).Trim()
+    Write-Host "GPU state: $gpuState"
+    Set-Content -LiteralPath (Join-Path $teleDir0 "gpu-state_$(Get-Date -Format 'yyyyMMdd-HHmmss').txt") -Value $gpuState -Encoding ascii
+    $busy = @()
+    for ($k = 0; $k -lt 5; $k++) {
+        $u = ((nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits) | Out-String).Trim()
+        $busy += [int]$u
+        if ($k -lt 4) { Start-Sleep -Seconds 1 }
+    }
+    if (($busy | Measure-Object -Maximum).Maximum -gt 10) {
+        Write-Host ("WARNING: GPU busy before the benchmark (util {0}%) - close other GPU apps for clean numbers" -f ($busy -join ','))
+    }
+} catch { Write-Host "GPU state/idle check unavailable: $_" }
+
 $bodyFile = Join-Path $env:TEMP "strata-bench-body.json"
 
 function Invoke-BenchRun {
@@ -138,6 +157,12 @@ if ($PromptFile) {
 }
 
 # --- HWiNFO64 telemetry: start background collector (never fatal) -----------
+# Auto-extend the capture window so long soaks are not silently truncated.
+$needSec = [int](($Runs + 3) * ($MaxTokens / 100.0 + 12) + 30)
+if ($TeleDuration -lt $needSec) {
+    Write-Host "Telemetry auto-extended: $TeleDuration s -> $needSec s (estimated need for $Runs run(s) at $MaxTokens tokens)"
+    $TeleDuration = $needSec
+}
 $hwCsv = $hwTagFile = $hwStopFile = $hwSummary = $hwProc = $null
 if (-not $NoHwinfo) {
     try {
