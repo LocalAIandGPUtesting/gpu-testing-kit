@@ -44,6 +44,7 @@ class SuiteSweep(uv.Sweep):
         self.order_index = 0
         self.reference_done = False
         self.planned = []
+        self.original_busy_clock = args.busy_clock
 
     # ---- logging goes to suite_log.txt
     def log(self, msg):
@@ -97,23 +98,25 @@ class SuiteSweep(uv.Sweep):
         return steps
 
     def order_steps(self, steps):
+        """Always measure the reference first, then order only the candidates."""
+        reference = [st for st in steps if st["name"] == "baseline"]
+        candidates = [st for st in steps if st["name"] != "baseline"]
         mode = self.a.order
         if mode == "sequential":
-            return list(steps)
+            return reference + candidates
         if mode == "random":
-            out = list(steps)
-            random.Random(self.a.order_seed).shuffle(out)
-            return out
-        # interleaved: lowest, highest, 2nd lowest, 2nd highest, ...
-        s = sorted(steps, key=lambda x: x["pct"])
-        out, lo, hi = [], 0, len(s) - 1
+            random.Random(self.a.order_seed).shuffle(candidates)
+            return reference + candidates
+        # Alternate candidate extremes, not reference and candidate blocks.
+        ordered = sorted(candidates, key=lambda st: st["pct"])
+        out, lo, hi = [], 0, len(ordered) - 1
         while lo <= hi:
-            out.append(s[lo])
+            out.append(ordered[lo])
             if lo != hi:
-                out.append(s[hi])
+                out.append(ordered[hi])
             lo += 1
             hi -= 1
-        return out
+        return reference + out
 
     def step_desc(self, st):
         if st["kind"] == "uv_base":
@@ -163,7 +166,9 @@ class SuiteSweep(uv.Sweep):
         L = []
         L.append("%s sweep plan (session %s)" % (self.sweep, self.session))
         L.append("  mode: %s" % ("manual (you apply each setting)" if a.manual else "tool"))
-        L.append("  power limit: must be %d W (never changed by this script)" % a.power_limit)
+        L.append("  power limit: must be %s (never changed by this script)" %
+                 ("factory default, detected at runtime" if a.factory_baseline else "%d W" % a.power_limit))
+        L.append("  reference: " + self.reference_profile())
         if self.sweep == "undervolt":
             L.append("  peak voltage reference: %s" % ("%d mV" % self.peak_mv if self.peak_mv else "measured in reference probe"))
             L.append("  core clock target: %s" % ("%d MHz" % a.core_mhz if a.core_mhz else "reference under-load median"))
@@ -179,17 +184,16 @@ class SuiteSweep(uv.Sweep):
             L.append("  + baseline-check: stock again at the very end (A/B/A drift control)")
         for s in ordered:
             L.append("    %-10s %s" % (s["name"], self.step_desc(s)))
-        L.append("  restore at end / on error: release core clock lock (nvidia-smi -rgc) if set, "
-                 "stock voltage/clock, memory +%d: %s" % (a.mem_offset, self.cmd_str(self.restore_cmd())))
+        L.append("  recovery: release core clock lock if set, reset core curve and memory offset to zero; power limit unchanged")
         L.append("  per step: %d discarded warmup; count x %d%s%s%s" % (
             a.warmups, a.runs,
             "" if a.skip_realistic else "; prose x %d; code x %d" % (a.realistic_runs, a.realistic_runs),
             "" if a.skip_correctness else "; %d known-answer questions" % len(uv.KNOWN_ANSWERS),
             "" if a.skip_long else "; cold prefill + decode at %s x %d" % (self.build_contexts(), a.long_runs)))
-        n = len(steps) + (1 if self.sweep != "undervolt" or a.order != "sequential" else 0)
-        total = self.per_step_seconds() * len(steps) + 120  # + reference probe
+        n = len(steps) + int(a.recheck_baseline)
+        total = self.per_step_seconds() * n + 120
         L.append("  estimated runtime: ~%d min (%d measured steps x ~%.1f min), rough"
-                 % (round(total / 60), len(steps), self.per_step_seconds() / 60))
+                 % (round(total / 60), n, self.per_step_seconds() / 60))
         L.append("  output folder: %s" % self.out)
         return L
 
@@ -225,23 +229,25 @@ class SuiteSweep(uv.Sweep):
     # ---- applying a step
     def release_lock(self, why):
         if not self.locked:
-            return
+            return True
         self.log("release core clock lock (%s): nvidia-smi -rgc" % why)
         rc, out = uv.run_cmd(["nvidia-smi", "-rgc"])
         self.log("    exit %d: %s" % (rc, out.splitlines()[-1] if out else ""))
         if rc == 0:
             self.locked = False
+        return rc == 0
 
     def apply_step(self, st):
         a = self.a
         k = st["kind"]
         if a.manual:
+            if k == "core" and st["clock"] <= (self.stock_clock or 1950):
+                self.locked = True
             self.manual_pause("Apply step %s: %s. Keep power limit %d W." % (st["name"], self.step_desc(st), a.power_limit))
             self.tuned = True
-            if k == "core" and st["clock"] <= (self.stock_clock or 1950):
-                self.locked = True  # assume user locked; restore will try -rgc
             return
-        self.release_lock("before " + st["name"])
+        if not self.release_lock("before " + st["name"]):
+            raise uv.StopSweep("could not release the previous core clock lock")
         if k in ("uv_base", "core_base"):
             self.apply_tool(self.restore_cmd(), "%s: stock voltage/clock + memory +%d" % (st["name"], a.mem_offset))
         elif k == "uv":
@@ -259,6 +265,7 @@ class SuiteSweep(uv.Sweep):
             if c <= self.stock_clock:
                 cmd = self.lock_cmd(c)
                 self.log("lock core clock %d MHz: %s" % (c, self.cmd_str(cmd)))
+                self.locked = True  # attempt cleanup if the command partially applies
                 rc, out = uv.run_cmd(cmd)
                 self.log("    exit %d: %s" % (rc, out.splitlines()[-1] if out else ""))
                 if rc != 0:
@@ -286,7 +293,7 @@ class SuiteSweep(uv.Sweep):
         if tgt:
             self.a.busy_clock = max(900.0, self.a.busy_clock_frac * tgt)
         else:
-            self.a.busy_clock = 1800.0
+            self.a.busy_clock = self.original_busy_clock
 
     def verify_step(self, st):
         name = st["name"]
@@ -310,11 +317,15 @@ class SuiteSweep(uv.Sweep):
         if not mem_ok:
             raise uv.StopSweep("memory clock under load is not ~%d MHz (effective) at step %s" % (expect, name))
         tgt_mv = st.get("mv") if st["kind"] == "uv" else None
+        if tgt_mv and not volt and self.a.strict_voltage:
+            raise uv.StopSweep("strict voltage verification: sensor samples unavailable")
         if tgt_mv and volt and max(volt) * 1000 > tgt_mv + self.a.volt_tol_mv:
             self.log("WARNING: voltage under load reached %.0f mV, above the %d mV cap." % (max(volt) * 1000, tgt_mv))
             if self.a.strict_voltage:
                 raise uv.StopSweep("voltage cap not observed under load")
         tgt = self.target_core(st)
+        if tgt and clk is None and self.a.strict_clock:
+            raise uv.StopSweep("strict core clock verification: sensor samples unavailable")
         if tgt and clk is not None:
             diff = clk - tgt
             if abs(diff) > self.a.clock_tol:
@@ -331,6 +342,7 @@ class SuiteSweep(uv.Sweep):
         a = self.a
         name = st["name"]
         is_ref = name == "baseline"
+        self.active_step = name
         self.order_index += 1
         self.log("=== step %s (order %d) ===" % (name, self.order_index))
         self.apply_step(st)
@@ -339,6 +351,7 @@ class SuiteSweep(uv.Sweep):
         self.verify_step(st)
         step = dict(st)
         step["order_index"] = self.order_index
+        self.check_qa(step, is_ref)
 
         for w in range(a.warmups):
             row, text = self.do_request(step, self.count_messages(), min(a.count_tokens, 1500),
@@ -354,13 +367,16 @@ class SuiteSweep(uv.Sweep):
                     self.baseline_outputs[key] = text
                 base = self.baseline_outputs.get(key)
                 if base is not None:
-                    sim = uv.similarity(text, base)
+                    sim = (1.0 if text == base else None) if workload == "count" else uv.similarity(text, base)
                     row["similarity_vs_baseline"] = uv.r1(sim, 4)
                     row["exact_vs_baseline"] = int(text == base)
+            count_ok = self.check_count(row, text) if workload == "count" else True
             flags = self.plausibility(row, text, kind)
             if flags:
                 row["flags"] = "; ".join([x for x in [row["flags"]] + flags if x])
             self.append_row(row)
+            if not count_ok:
+                raise uv.StopSweep("invalid counting sequence in " + name)
             self.log("%s %s%s run %d: decode %s tok/s | prefill %s | power %s W | %s V | clk %s | drafts %s/%s | sim %s%s"
                      % (name, workload, ("@" + str(ctx)) if ctx else "", idx, row["decode_tok_s"],
                         row["prefill_tok_s"], row["power_avg_w"], row["voltage_avg_v"],
@@ -369,11 +385,6 @@ class SuiteSweep(uv.Sweep):
             hard = [f for f in flags if f.startswith("implausible") or f == "empty output"]
             if hard:
                 raise uv.StopSweep("implausible output in %s/%s: %s" % (name, workload, "; ".join(hard)))
-            sim = uv.fnum(row["similarity_vs_baseline"])
-            sim_thr = a.abort_similarity_long if workload == "longctx_decode" else a.abort_similarity
-            if kind == "decode" and sim is not None and sim < sim_thr:
-                raise uv.StopSweep("output diverged strongly from baseline (similarity %s < %s) in %s/%s - "
-                                   "possible instability" % (row["similarity_vs_baseline"], sim_thr, name, workload))
             return row
 
         for i in range(1, a.runs + 1):
@@ -383,22 +394,6 @@ class SuiteSweep(uv.Sweep):
                 measured([{"role": "user", "content": uv.PROSE_PROMPT}], a.realistic_tokens, "prose", "decode", None, i)
             for i in range(1, a.realistic_runs + 1):
                 measured([{"role": "user", "content": uv.CODE_PROMPT}], a.realistic_tokens, "code", "decode", None, i)
-        if not a.skip_correctness:
-            for q in uv.KNOWN_ANSWERS:
-                row, text = self.do_request(step, [{"role": "user", "content": q["prompt"]}],
-                                            a.qa_tokens, q["id"], "correctness", None, 1, False)
-                ok = uv.check_known(q["kind"], q["expected"], text)
-                row["known_answer_pass"] = int(bool(ok))
-                if is_ref:
-                    self.baseline_outputs[(q["id"], None)] = text
-                base = self.baseline_outputs.get((q["id"], None))
-                if base is not None:
-                    row["similarity_vs_baseline"] = uv.r1(uv.similarity(text, base), 4)
-                    row["exact_vs_baseline"] = int(text == base)
-                if not ok:
-                    row["flags"] = "known answer mismatch"
-                self.append_row(row)
-                self.log("%s %s: %s | answer %r" % (name, q["id"], "PASS" if ok else "MISMATCH", text[:60]))
         if not a.skip_long:
             for ctx in self.build_contexts():
                 for i in range(1, a.long_runs + 1):
@@ -407,6 +402,8 @@ class SuiteSweep(uv.Sweep):
                 for i in range(1, a.long_runs + 1):
                     measured([{"role": "user", "content": self.long_text(ctx, uv.LONG_TASK)}],
                              a.long_decode_tokens, "longctx_decode", "decode", ctx, i)
+
+        self.completed_steps.add(name)
 
     # ---- rows: add suite columns
     def do_request(self, step, *args, **kwargs):
@@ -444,7 +441,7 @@ class SuiteSweep(uv.Sweep):
         for r in self.rows:
             if r.get("similarity_vs_baseline") not in ("", None):
                 continue
-            if str(r.get("discarded")) == "1" or r["kind"] == "prefill":
+            if str(r.get("discarded")) == "1" or r["kind"] == "prefill" or r["workload"] == "count":
                 continue
             b = base_rows.get((r["workload"], str(r["context_target"])))
             if not b or not r.get("output_file") or not b.get("output_file"):
@@ -485,6 +482,7 @@ class SuiteSweep(uv.Sweep):
                   "cpu_clock_avg_mhz", "cpu_eff_clock_avg_mhz",
                   "cpu_pkg_power_avg_w", "cpu_pkg_power_peak_w",
                   "cpu_pkg_temp_max_c", "ram_used_avg_mb"]
+        fields += uv.SUMMARY_FIELDS
         base, out_rows = {}, []
         base_acc = {}
         order = [s["name"] for s in self.steps]
@@ -544,6 +542,7 @@ class SuiteSweep(uv.Sweep):
                 for k in ("decode_tok_s_median", "decode_tok_s_min", "decode_tok_s_max",
                           "decode_change_pct", "prefill_tok_s_median", "prefill_change_pct"):
                     row[k] = ""
+            self.add_request_summary(row, rs)
             out_rows.append((row, (wl, ctx), dec, pre, pw, tpj))
         final = []
         for row, key, dec, pre, pw, tpj in out_rows:
@@ -573,6 +572,7 @@ class SuiteSweep(uv.Sweep):
                 if ch is not None and abs(ch) > 3.0:
                     self.log("DRIFT WARNING: count baseline-check decode is %+.1f%% from baseline - "
                              "session may be drift-contaminated; treat the deltas with care" % ch)
+        self.annotate_summary(final)
         path = self.out / "suite_summary.csv"
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fields)
@@ -582,6 +582,8 @@ class SuiteSweep(uv.Sweep):
         ref = {"undervolt": "stock voltage", "memory": "memory +0", "core": "stock unlocked core clock"}[self.sweep]
         lines = ["%s sweep summary (session %s)" % (self.sweep, self.session),
                  "peak voltage reference: %s mV; stock core clock: %s MHz; order: %s" % (self.peak_mv, self.stock_clock, self.a.order),
+                  "reference: " + self.reference_profile(),
+                  "Invalid/unverified rows retain diagnostics only; see CSV step_status and comparison_eligible.",
                  "grouped per workload; changes are vs the baseline step (%s)" % ref, ""]
         lines.append("%-16s %-7s %-10s %3s %8s %7s %8s %7s %7s %7s %7s %6s %6s %6s %6s %s" % (
             "workload", "ctx", "step", "n", "decode", "d%", "prefill", "p%", "W avg", "W peak",
@@ -600,12 +602,17 @@ class SuiteSweep(uv.Sweep):
     # ---- restore
     def restore(self, reason):
         if self.restored:
-            return
-        self.release_lock("restore: " + reason)
-        if not self.tuned:
-            self.restored = True
-            return
-        super().restore(reason)
+            return bool(self.restore_ok)
+        try:
+            lock_ok = self.release_lock("restore: " + reason)
+        except Exception as exc:
+            lock_ok = False
+            self.log("RESTORE FAILED: core lock release: %s" % exc)
+        curve_ok = super().restore(reason)
+        self.restore_ok = bool(lock_ok and curve_ok)
+        if not lock_ok:
+            self.log("RESTORE FAILED: core clock lock was not released; verify/reset manually")
+        return self.restore_ok
 
     # ---- main
     def run(self):
@@ -620,12 +627,13 @@ class SuiteSweep(uv.Sweep):
             print("  - simple-nvidia-undervolt: %s" % (self.tool or "NOT FOUND"))
             print("  - MSI Afterburner running: %s" % ("YES - close it or expect it to fight the tuning" if uv.process_running("MSIAfterburner.exe") else "no"))
             try:
-                print("  - power limit now: %s W (need %d W)" % (uv.smi_query(["power.limit"])[0], a.power_limit))
+                print("  - power limit now: %s W (need %s)" %
+                      (uv.smi_query(["power.limit"])[0], "factory default" if a.factory_baseline else "%d W" % a.power_limit))
             except Exception as exc:
                 print("  - power limit: could not read (%s)" % exc)
             try:
                 import hwinfo_reader
-                missing = uv.Sampler(hwinfo_reader).resolve()
+                missing = uv.Sampler(hwinfo_reader).resolve(a.hwinfo_gpu_group)
                 print("  - HWiNFO sensors missing: %s" % (", ".join(missing) if missing else "none"))
             except BaseException as exc:
                 print("  - HWiNFO: %s" % exc)
@@ -644,15 +652,22 @@ class SuiteSweep(uv.Sweep):
             if not a.manual and not a.allow_afterburner:
                 print("Stopping. Close MSI Afterburner, or re-run with --allow-afterburner, or use --manual.")
                 return 2
+        self.prepare_gpu()
         self.check_power_limit("start")
         import hwinfo_reader
         self.hw = hwinfo_reader
         probe = uv.Sampler(self.hw)
-        missing = probe.resolve()
+        missing = probe.resolve(a.hwinfo_gpu_group)
         if missing:
             self.log("WARNING: HWiNFO sensors not found: %s" % ", ".join(missing))
+            if "temp_c" in missing:
+                raise uv.StopSweep("GPU core temperature sensor required for thermal protection")
             if "voltage_v" in missing and self.peak_mv is None:
                 raise uv.StopSweep("GPU core voltage sensor not found and no --peak-mv given")
+        initial_reading = probe.sample_once()
+        temp = uv.fnum(initial_reading.get("temp_c")) if initial_reading else None
+        if temp is None or temp >= a.max_gpu_temp:
+            raise uv.StopSweep("GPU temperature missing or above threshold before tuning")
         self.strata = uv.Strata(a.model, a.api_url, a.api_key)
         uv.Sampler.mapping_template = dict(probe.mapping)
         self.log("model: %s | memory base: %.0f MHz (x%g factor)"
@@ -690,19 +705,24 @@ class SuiteSweep(uv.Sweep):
                 self.run_step(rc)
         except KeyboardInterrupt:
             status = "interrupted (Ctrl+C)"
+            self.record_failure(status)
             self.log(status)
         except uv.StopSweep as exc:
             status = "stopped: %s" % exc
+            self.record_failure(status)
             self.log("STOP: %s" % exc)
         except Exception as exc:
             status = "crashed: %r" % exc
+            self.record_failure(status)
             self.log("CRASH: %r" % exc)
         finally:
-            self.restore(status)
+            if not self.restore(status):
+                status = "recovery failed"
         try:
             self.compare_with_baseline()
             self.write_summary()
         except Exception as exc:
+            status = "summary failed"
             self.log("summary failed: %s" % exc)
         self.log("=== %s === results: %s" % (status, self.out))
         return 0 if status == "completed" else 1
@@ -756,17 +776,23 @@ def parse_args(argv):
     p.add_argument("--busy-clock", type=float, default=1800.0)
     p.add_argument("--min-decode", type=float, default=20.0)
     p.add_argument("--max-decode", type=float, default=400.0)
-    p.add_argument("--abort-similarity", type=float, default=0.5, help="abort threshold for count/prose/code similarity")
-    p.add_argument("--abort-similarity-long", type=float, default=0.2, help="abort threshold for longctx_decode (noisier)")
+    p.add_argument("--abort-similarity", type=float, default=0.5, help="legacy option; count uses exact prefix validation, prose/code similarity is diagnostic only")
+    p.add_argument("--abort-similarity-long", type=float, default=0.2, help="legacy option; long-context similarity is diagnostic only")
     p.add_argument("--recheck-baseline", action="store_true", help="re-measure stock at the end (A/B/A); warns on drift")
     p.add_argument("--no-idle-check", action="store_true", help="skip the pre-run GPU-busy warning")
     p.add_argument("--outdir", default=str(uv.REPORTS))
-    return p.parse_args(argv)
+    uv.add_reliability_args(p)
+    args = uv.validate_args(p, p.parse_args(argv))
+    if any(c <= 0 for c in args.core_clocks) or len(set(args.core_clocks)) != len(args.core_clocks):
+        p.error("--core-clocks must contain unique positive clocks")
+    if not 0 < args.busy_clock_frac <= 1:
+        p.error("--busy-clock-frac must be in (0, 1]")
+    return args
 
 
 def run_one(args, sweep):
     import signal
-    sw = SuiteSweep(args, sweep)
+    sw = SuiteSweep(argparse.Namespace(**vars(args)), sweep)
     if args.dry_run:
         return sw.run()
 
@@ -779,6 +805,10 @@ def run_one(args, sweep):
             pass
     try:
         return sw.run()
+    except uv.StopSweep as exc:
+        sw.restore("preflight failed")
+        sw.log("STOP: %s" % exc)
+        return 2
     except BaseException as exc:
         sw.restore("unhandled %r" % exc)
         raise
