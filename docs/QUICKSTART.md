@@ -6,7 +6,7 @@ For someone with a different NVIDIA card. The worked example is an RTX 3060;
 ## 1. Install
 
 - Windows 11, recent NVIDIA driver, Python 3.11+.
-- `pip install -r requirements.txt`  (nvidia-ml-py 12.x for `gpu-tune.py`).
+- `python -m pip install -r docs/requirements.txt` (from the repository root)  (nvidia-ml-py 12.x for `gpu-tune.py`).
 - HWiNFO64: enable **Settings → Shared Memory Support**, then open the **Sensors**
   window. Set the sensor polling period to ≤ 1000 ms. Free edition stops after
   ~12 h per session — restart it for long soaks.
@@ -26,19 +26,19 @@ If PowerShell blocks scripts, run them via:
 
 1. **Baseline first.** `gpu-tune.py status` (allowed power-limit range), then
    `bench-strata.ps1` on stock settings. Record tok/s, power, clocks.
-2. **Power ceiling.** `gpu-tune.py apply --pl <max>` — headroom lets the card hold
-   clock instead of trading it for power.
+2. **Fixed power limit.** Record the chosen limit; use the factory limit for `--factory-baseline`. Don't change it during the sweep.
 3. **Undervolt sweep.** Preview: `python undervolt_sweep.py --dry-run`. Then:
    `python undervolt_sweep.py --steps 8 --mem-offset 700 --power-limit <your PL> --recheck-baseline`.
-   It measures your peak voltage and core clock, gates every step on correctness,
-   and restores stock at the end.
+   It measures peak voltage and core clock, checks known answers before performance, and resets the core curve and memory offset to zero at the end. It checks command success and unchanged power limit, not full curve readback. Prior custom tuning must be reapplied separately.
 4. **Order matters.** Power limit (NVML) first, *then* the curve tool. Reversing
    can wipe the curve you just wrote.
 5. **Interleave for honest deltas.** `python bench_suite.py undervolt --order interleaved --recheck-baseline`
-   alternates steps so drift doesn't masquerade as a tuning effect.
+   measures the reference first, alternates candidate extremes, and rechecks the reference at the end.
 6. **Verify.** Known-answer suite + a long run (`bench-strata.ps1 -Runs 16` or
    `sustained_inference_test.py`), then `analyze-load.py <csv>` and
    `make-power-chart.py <csv> out.html "your title"`.
+
+For the v0.2 development version, follow [the hardware validation checklist](RELIABILITY.md) before using the full sweep.
 
 ## 4. Persist at logon (optional)
 
@@ -66,5 +66,4 @@ persist its own task (that would create two competing tasks).
 - Report n and the min/max spread; single-digit-% deltas at n=1 are noise.
 - Compare against a same-day baseline, and watch the acceptance-drift flags.
 - Scrub logs/telemetry/charts for usernames, machine names and API keys.
-- Regenerate the example charts/summaries with the current scripts so they show
-  the spread columns and QA blanking (the shipped examples predate those).
+- Keep original example files unchanged: they are historical evidence. Run fresh experiments for the new schema.
