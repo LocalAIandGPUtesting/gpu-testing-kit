@@ -1,0 +1,112 @@
+13:31:56 power limit (start): set 187.0 W, enforced 187.0 W
+13:31:56 Undervolt sweep plan (session 20270101-133156)
+13:31:56   mode: tool (simple-nvidia-undervolt)
+13:31:56   memory: +700 MHz (expect ~8201 MHz effective under load)
+13:31:56   power limit: must be 187 W (never changed by this script)
+13:31:56   peak voltage reference: 1081 mV (parameter)
+13:31:56   core clock target: 2050 MHz
+13:31:56   step baseline: stock voltage, memory +700
+13:31:56       C:\LocalAI\Hardware-Lab\simple-nvidia-undervolt.exe --mem-offset 700 --no-persist
+13:31:56   step -8%: cap 995 mV
+13:31:56       C:\LocalAI\Hardware-Lab\simple-nvidia-undervolt.exe --mv 995 --mhz 2050 --mem-offset 700 --no-persist
+13:31:56   restore at end / on error: stock voltage, memory +700 kept
+13:31:56       C:\LocalAI\Hardware-Lab\simple-nvidia-undervolt.exe --mem-offset 700 --no-persist
+13:31:56   per step: 1 discarded warmup; workloads:
+13:31:56     count  (fixed counting prompt, max 6000 tokens) x 1
+13:31:56     known-answer questions x 5, plus output comparison of count/prose/code vs baseline
+13:31:56     longctx_prefill (cold, random prefix) at [4096, 16384, 32768] x 1
+13:31:56     longctx_decode  (decode after that context, max 400 tokens) x 1
+13:31:56   thinking: requested off; temperature 0; seed 1
+13:31:56   estimated runtime: ~11 min total (2 steps x ~5.3 min), rough
+13:31:56   output folder: C:\LocalAI\Reports\qa-long-newengine\undervolt_20270101-133156
+13:31:56 steps: baseline, uv8 (995 mV)
+13:31:56 === step baseline ===
+13:31:56 baseline: stock voltage + memory +700: C:\LocalAI\Hardware-Lab\simple-nvidia-undervolt.exe --mem-offset 700 --no-persist
+13:31:57     | Tuning NVIDIA GeForce RTX 3060:
+13:31:57     |   Memory: 8201 MHz (+700 from 7501 stock)
+13:31:57     |   Core V/F curve: cleared 66 offset point(s).
+13:31:57     |   Memory & core clock offsets: reset to 0.
+13:31:57     |   Core voltage boost: reset to 0%.
+13:31:57     |   Memory clock offset written.
+13:31:57     | 
+13:31:57     | Done (not persisted). Use 'clear' to restore stock; omit --no-persist to re-apply at logon.
+13:32:02 power limit (baseline): set 187.0 W, enforced 187.0 W
+13:32:29 power limit (verify baseline): set 187.0 W, enforced 187.0 W
+13:32:29 verify baseline: memory HWiNFO 2000 MHz real (~8001 effective), nvidia-smi 810.0; core clock median 1965.0; voltage median 1.081 V max 1.081 V; busy samples 15
+13:32:29 steps: baseline, uv8 (995 mV)
+13:32:40 warmup 1 discarded: decode 172.1 tok/s
+13:33:18 baseline count run 1: decode 177.0 tok/s | prefill 186.0 | power 182.0 W | 1.075 V | clk 1942.0 | drafts 3993/4099 | sim 1.0
+13:33:20 baseline qa_json: PASS | answer '{"ok": true, "count": 3}'
+13:33:22 baseline qa_sort: PASS | answer '```json\n[-4, 1, 2, 9]\n```'
+13:33:24 baseline qa_arith: PASS | answer '391'
+13:33:25 baseline qa_ready: PASS | answer 'READY'
+13:33:27 baseline qa_capital: PASS | answer 'Canberra'
+13:33:30 baseline longctx_prefill@4096 run 1: decode None tok/s | prefill 1896.4 | power  W |  V | clk  | drafts 0/0 | sim  | FLAGS: no busy HWiNFO samples
+13:33:36 baseline longctx_decode@4096 run 1: decode 112.2 tok/s | prefill 1937.7 | power 158.2 W | 1.081 V | clk 1957.0 | drafts 215/330 | sim 1.0
+13:33:41 baseline longctx_prefill@16384 run 1: decode None tok/s | prefill 2267.3 | power 156.0 W | 1.062 V | clk 1934.5 | drafts 0/0 | sim 
+13:33:50 baseline longctx_decode@16384 run 1: decode 135.1 tok/s | prefill 2311.3 | power 164.9 W | 1.073 V | clk 1942.0 | drafts 205/276 | sim 1.0
+13:34:01 baseline longctx_prefill@32768 run 1: decode None tok/s | prefill 2146.6 | power 180.2 W | 1.062 V | clk 1927.0 | drafts 0/0 | sim 
+13:34:14 baseline longctx_decode@32768 run 1: decode 134.3 tok/s | prefill 2233.6 | power 173.9 W | 1.072 V | clk 1942.0 | drafts 235/331 | sim 1.0
+13:34:14 === step uv8 ===
+13:34:14 apply uv8: 995 mV @ 2050 MHz: C:\LocalAI\Hardware-Lab\simple-nvidia-undervolt.exe --mv 995 --mhz 2050 --mem-offset 700 --no-persist
+13:34:14     | Tuning NVIDIA GeForce RTX 3060:
+13:34:14     |   Planning from the reference curve (saved 2027-01-01 00:24 at 46 C).
+13:34:14     |   Voltage cap: 993 mV (nearest anchor to 995 mV)
+13:34:14     |   Frequency: 2050 MHz
+13:34:14     |   Memory: 8201 MHz (+700 from 7501 stock)
+13:34:14     |   Probed 9 adjusted curve write(s); none landed the planned operating point exactly - kept the closest (1051 mV / ~2071 MHz).
+13:34:14     |   Operating point: 995 mV / ~2064 MHz (no measurable reduction to verify the write against) - the flatten's tail reads back a bin higher from 1056 mV up, so the boost may settle at 1051 mV / ~2071 MHz
+13:34:14     | 
+13:34:14     | Done (not persisted). Use 'clear' to restore stock; omit --no-persist to re-apply at logon.
+13:34:19 power limit (uv8): set 187.0 W, enforced 187.0 W
+13:34:46 power limit (verify uv8): set 187.0 W, enforced 187.0 W
+13:34:46 verify uv8: memory HWiNFO 2000 MHz real (~8001 effective), nvidia-smi 405.0; core clock median 2062.0; voltage median 1.006 V max 1.006 V; busy samples 15
+13:34:57 warmup 1 discarded: decode 181.1 tok/s
+13:35:32 uv8 count run 1: decode 179.9 tok/s | prefill 437.1 | power 164.4 W | 1.0 V | clk 2062.0 | drafts 3993/4099 | sim 1.0
+13:35:34 uv8 qa_json: PASS | answer '```json\n{"ok": true, "count": 3}\n```'
+13:35:36 uv8 qa_sort: PASS | answer '```json\n[-4, 1, 2, 9]\n```'
+13:35:37 uv8 qa_arith: PASS | answer '391'
+13:35:39 uv8 qa_ready: PASS | answer 'READY'
+13:35:40 uv8 qa_capital: PASS | answer 'Canberra'
+13:35:43 uv8 longctx_prefill@4096 run 1: decode None tok/s | prefill 1973.5 | power 81.3 W | 1.037 V | clk 2077.0 | drafts 0/0 | sim 
+13:35:48 uv8 longctx_decode@4096 run 1: decode 140.6 tok/s | prefill 2015.6 | power 126.1 W | 1.0 V | clk 2062.0 | drafts 218/300 | sim 0.3602
+13:35:54 uv8 longctx_prefill@16384 run 1: decode None tok/s | prefill 2384.7 | power 141.5 W | 1.0 V | clk 2058.5 | drafts 0/0 | sim 
+13:36:03 uv8 longctx_decode@16384 run 1: decode 123.2 tok/s | prefill 2061.9 | power 129.0 W | 0.998 V | clk 2062.0 | drafts 223/349 | sim 0.8193
+13:36:12 uv8 longctx_prefill@32768 run 1: decode None tok/s | prefill 2518.8 | power 166.5 W | 0.992 V | clk 2051.0 | drafts 0/0 | sim 
+13:36:28 uv8 longctx_decode@32768 run 1: decode 125.3 tok/s | prefill 1861.5 | power 164.9 W | 0.981 V | clk 2055.0 | drafts 209/309 | sim 0.2253
+13:36:28 restore (completed): C:\LocalAI\Hardware-Lab\simple-nvidia-undervolt.exe --mem-offset 700 --no-persist
+13:36:28     restore exit 0: Done (not persisted). Use 'clear' to restore stock; omit --no-persist to re-apply at logon.
+
+Undervolt sweep summary (session 20270101-133156)
+peak voltage reference: 1081 mV (parameter); core clock target: 2050 MHz
+changes are vs the baseline step for the same workload and context
+
+step      workload         ctx       n   decode      d%  prefill      p%   W avg  W peak   tok/J    sim   tmax    hot known
+baseline  count                      1    177.0     0.0    186.0     0.0   182.0   186.3   0.973    1.0   66.3   78.9 
+baseline  longctx_decode   16384     1    135.1     0.0   2311.3     0.0   164.9   179.3   0.819    1.0   63.4   77.3 
+baseline  longctx_decode   32768     1    134.3     0.0   2233.6     0.0   173.9   180.8   0.773    1.0   65.5   79.2 
+baseline  longctx_decode   4096      1    112.2     0.0   1937.7     0.0   158.2   163.6   0.709    1.0   61.0   74.2 
+baseline  longctx_prefill  16384     1                    2267.3     0.0   156.0   180.3                  63.9   77.4 
+baseline  longctx_prefill  32768     1                    2146.6     0.0   180.2   183.6                  65.1   79.1 
+baseline  longctx_prefill  4096      1                    1896.4     0.0                                              
+baseline  qa_arith                   1     77.8     0.0    118.4     0.0    67.3    67.3            1.0   54.2   65.8 1/1
+baseline  qa_capital                 1     44.4     0.0    129.5     0.0                            1.0               1/1
+baseline  qa_json                    1     86.1     0.0     82.6     0.0   186.0   186.0            1.0   66.3   78.7 1/1
+baseline  qa_ready                   1     39.7     0.0    131.4     0.0    67.3    67.3            1.0   54.2   65.8 1/1
+baseline  qa_sort                    1     92.8     0.0    129.4     0.0                            1.0               1/1
+uv8       count                      1    179.9     1.6    437.1   135.0   164.4   168.7   1.095    1.0   64.2   76.4 
+uv8       longctx_decode   16384     1    123.2    -8.8   2061.9   -10.8   129.0   164.1   0.955 0.8193   61.8   75.1 
+uv8       longctx_decode   32768     1    125.3    -6.7   1861.5   -16.7   164.9   168.6    0.76 0.2253   63.1   76.6 
+uv8       longctx_decode   4096      1    140.6    25.3   2015.6     4.0   126.1   142.5   1.115 0.3602   60.1   72.2 
+uv8       longctx_prefill  16384     1                    2384.7     5.2   141.5   165.0                  61.9   75.0 
+uv8       longctx_prefill  32768     1                    2518.8    17.3   166.5   173.1                  63.8   77.1 
+uv8       longctx_prefill  4096      1                    1973.5     4.1    81.3   109.6                  58.8   71.3 
+uv8       qa_arith                   1     69.4   -10.8    129.0     9.0                            1.0               1/1
+uv8       qa_capital                 1     44.8     0.9    152.3    17.6    67.1    67.1            1.0   52.8   64.4 1/1
+uv8       qa_json                    1     92.4     7.3     96.3    16.6                            0.8               1/1
+uv8       qa_ready                   1     38.2    -3.8    144.7    10.1                            1.0               1/1
+uv8       qa_sort                    1     89.5    -3.6    122.2    -5.6                            1.0               1/1
+
+13:36:28 summary written: C:\LocalAI\Reports\qa-long-newengine\undervolt_20270101-133156\undervolt_summary.csv
+13:36:28 === completed === results: C:\LocalAI\Reports\qa-long-newengine\undervolt_20270101-133156
+sweep exit 0 

@@ -1,0 +1,13 @@
+step,step_pct,target_mv,workload,kind,context_target,n,decode_tok_s_median,decode_change_pct,prefill_tok_s_median,prefill_change_pct,power_avg_w,power_peak_w,power_change_pct,nvvdd_avg_w,decode_tokens_per_joule,tpj_change_pct,voltage_avg_v,clock_median_mhz,effective_clock_avg_mhz,temp_max_c,hotspot_max_c,pl_power_frac,pl_thermal_frac,draft_accept_rate,similarity_min,known_answer_pass,flags
+baseline,0,,count,decode,,1,176.9,0.0,221.2,0.0,180.9,186.0,0.0,143.1,0.978,0.0,1.075,1935.0,1933.0,65.7,78.2,0.943,0.0,0.999,1.0,,
+baseline,0,,qa_arith,correctness,,1,110.2,0.0,226.9,0.0,178.7,178.7,0.0,135.7,,,1.081,1942.0,1930.0,67.5,80.5,1.0,0.0,1.0,1.0,1/1,
+baseline,0,,qa_capital,correctness,,1,67.3,0.0,224.5,0.0,,,,,,,,,,,,,,0.0,1.0,1/1,
+baseline,0,,qa_json,correctness,,1,130.0,0.0,169.1,0.0,179.8,184.5,0.0,138.5,,,1.059,1942.0,1919.0,67.2,81.4,0.872,0.0,0.875,1.0,1/1,
+baseline,0,,qa_ready,correctness,,1,77.5,0.0,217.7,0.0,,,,,,,,,,,,,,0.0,1.0,1/1,
+baseline,0,,qa_sort,correctness,,1,153.8,0.0,165.2,0.0,178.9,182.2,0.0,138.5,,,1.071,1942.0,1919.0,68.6,83.2,0.614,0.0,0.9167,1.0,1/1,
+uv8,-8,995,count,decode,,1,185.5,4.9,167.8,-24.1,170.9,186.6,-5.5,129.5,1.086,11.0,1.007,2055.0,2050.0,64.0,76.4,0.176,0.0,0.999,1.0,,
+uv8,-8,995,qa_arith,correctness,,1,150.9,36.9,241.5,6.4,,,,,,,,,,,,,,1.0,1.0,1/1,
+uv8,-8,995,qa_capital,correctness,,1,61.6,-8.5,216.6,-3.5,,,,,,,,,,,,,,0.0,1.0,1/1,
+uv8,-8,995,qa_json,correctness,,1,141.7,9.0,233.4,38.0,166.5,166.5,-7.4,124.6,,,1.0,2055.0,2047.0,63.6,75.5,0.0,0.0,0.8333,0.8,1/1,
+uv8,-8,995,qa_ready,correctness,,1,75.2,-3.0,224.2,3.0,,,,,,,,,,,,,,0.0,1.0,1/1,
+uv8,-8,995,qa_sort,correctness,,1,152.7,-0.7,215.2,30.3,166.5,166.5,-6.9,124.6,,,1.0,2055.0,2047.0,63.6,75.5,0.0,0.0,0.9167,1.0,1/1,

@@ -1,0 +1,85 @@
+# GPU Testing Kit — tune, benchmark, verify a local LLM on your NVIDIA card
+
+A practical kit for squeezing real tokens/sec out of a local LLM (Strata engine) on
+Windows, without MSI Afterburner: measure a baseline, undervolt + overclock the GPU,
+prove it's still *correct*, prove it's *stable*, and re-apply everything at logon.
+
+Everything here was developed on a Core Ultra 5 250K Plus + RTX 3060 12 GB, but the
+scripts derive per-card values themselves — the numbers below are *this card's*
+outcome, not requirements.
+
+## What's inside
+
+| Path | What it is |
+|---|---|
+| `scripts/undervolt_sweep.py` + `UNDERVOLT.md` | The main tool: baseline measurement, voltage/clock steps, correctness gates, long-context tests, CSV summary |
+| `scripts/bench-strata.ps1` | 24k-token benchmark harness against the local Strata API (runs + warm/cold timing passes, optional HWiNFO telemetry) |
+| `scripts/hwinfo-bench-collect.py` | HWiNFO64 telemetry collector (1 Hz CSV; writes at the end — the file appearing late is normal) |
+| `scripts/analyze-load.py` | Working-time stats from a telemetry CSV (`analyze-load.py <csv> --load 80`) |
+| `scripts/make-power-chart.py` | Power/temp/clock chart (`make-power-chart.py <csv> <out.html>`, positional args only) |
+| `scripts/gpu-tune.py` | NVML power-limit + clock status/apply (`gpu-tune.py apply --pl 187`) |
+| `scripts/gpu-tune.bat` | Logon re-application template (edit the paths to your machine) |
+| `scripts/analyze_bench.py`, `ANALYZER.md`, `sustained_inference_test.py` | Longer-run analysis and sustained-inference testing |
+| `prompts/` | The benchmark prompts used for every number in this kit |
+| `examples/` | One complete real session: telemetry CSVs, logs, sweep summaries, charts, notes |
+
+## Prerequisites
+
+- Windows 11, recent NVIDIA driver, Python 3.11+, HWiNFO64 installed
+- Strata (local LLM app) with its API reachable on localhost
+- `simple-nvidia-undervolt.exe` (vuplea) — **linked, not bundled**: grab the release
+  from the project page and point the scripts at it (`--tool <path>`)
+- Administrator rights for the NVML/NVAPI calls
+
+## The path (what we did, in order)
+
+1. **Baseline first.** Run `bench-strata.ps1` on stock settings and record tokens/sec,
+   power and clocks. Every claim below is relative to a *same-day stock baseline*,
+   measured minutes apart — that's the only honest comparison.
+2. **Find your power ceiling.** `gpu-tune.py status` prints the allowed PL range;
+   raise it (`apply --pl <max>`) — more headroom lets the card hold clock instead of
+   trading it for power.
+3. **Undervolt sweep.** `undervolt_sweep.py --dry-run` prints the plan (it measures
+   your baseline and peak voltage itself). Then run it for real. It gates every step
+   on correctness, so a "faster" config that starts answering differently never wins.
+4. **Order matters.** Power limit first (NVML), *then* the curve tool. Reversing the
+   order can wipe the curve you just wrote.
+5. **Persist it.** A scheduled task at logon runs `gpu-tune.bat` (self-elevating).
+   At a real logon the GPU is cold and the apply lands exactly on target; applied
+   warm it can land one driver bin higher — harmless (still below stock peak).
+6. **Verify.** Correctness suite (known-answer questions) + a long sustained run
+   (`bench-strata.ps1 -Runs 16` or `sustained_inference_test.py`), then
+   `analyze-load.py` and `make-power-chart.py` on the telemetry.
+
+## Per-card notes (learned the hard way — read these)
+
+- **Memory offsets land short.** On this card/driver the *measured* memory clock sits
+  ~200 MHz below the configured offset: +500 → 7801 running, +700 → 8001 running.
+  Don't trust the configured number — verify with nvidia-smi/HWiNFO under load and
+  raise the offset until the *measured* clock hits your target. The sweep's memory
+  gate needs a matching tolerance (`--mem-tol 300`).
+- **Peak voltage is per-card.** The 1081 mV reference and the 993 mV cap here are
+  this card's. The sweep measures yours; use what it reports.
+- **Prose/code similarity is intrinsically noisy.** Two identical temp-0 requests
+  diverge (0.3–0.5 similarity) even at stock voltage. Compare similarity against your
+  own same-day baseline, never against an absolute number. Count outputs and
+  known-answer questions are the reliable correctness signal.
+- **Invoke the undervolt tool through a `.cmd` wrapper** with an elevated `cmd /c` —
+  called directly from PowerShell it hangs waiting on input. UAC prompts can be
+  declined; just retry.
+- **Telemetry CSVs flush at the end** of a collection window. "File not on disk yet"
+  is not a failure — check the collector process instead.
+
+## What this machine's example shows (RTX 3060 12 GB)
+
+- **Speed:** +3–7% over stock on code/count/prose/prefill; **power −9 to −16%**;
+  **tokens/joule +13–25%**; hotspot −6 to −10 °C.
+- **Correctness:** 5/5 known-answer questions at stock *and* at the locked config
+  (both memory offsets tested) — `examples/reports/`.
+- **Stability:** 53-minute soak, 18 full 24k generations, zero drift, zero crashes —
+  `examples/telemetry/hw_20270101-100847.csv`, `examples/charts/power-pattern-soak.html`.
+- **Engine update A/B:** decode unchanged, first-token stalls eliminated, fewer power
+  excursions — `examples/notes/new-engine-benchmark.md`.
+- **RAM speed:** DDR5-7000 vs 5600 was worth ~1–3% decode — capacity mattered more.
+
+Open any `examples/charts/*.html` in a browser to see the raw traces behind the claims.

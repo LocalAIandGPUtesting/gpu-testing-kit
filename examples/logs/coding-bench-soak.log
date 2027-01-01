@@ -1,0 +1,120 @@
+API:     http://127.0.0.1:18500
+Model:   qwen4-35b-a3b-gsq-rco-iq3_xxs
+Max tok: 24000 per run, 16 run(s)
+
+Prompt:    C:\Users\ME\Documents\Strata\Workspace\coding-bench.txt (595 chars)
+HWiNFO:    C:\Users\ME\Documents\Strata\Workspace\telemetry\hw_20270101-100847.csv
+Warming up...
+Run 1 / 16 ...
+Run 2 / 16 ...
+Run 3 / 16 ...
+Run 4 / 16 ...
+Run 5 / 16 ...
+Run 6 / 16 ...
+Run 7 / 16 ...
+Run 8 / 16 ...
+Run 9 / 16 ...
+Run 10 / 16 ...
+Run 11 / 16 ...
+Run 12 / 16 ...
+Run 13 / 16 ...
+Run 14 / 16 ...
+Run 15 / 16 ...
+Run 16 / 16 ...
+
+CompletionTokens TTFT_s GenSeconds TokPerSec Sample                                                                    
+---------------- ------ ---------- --------- ------                                                                    
+           24000    0.3     165.42     145.1 The user wants a production-quality Python library called "taskq". They...
+           24000  39.38     165.82     144.7 The user wants a production-quality Python library called "taskq". Let ...
+           24000  45.43     164.66     145.8 The user wants a production-quality Python library called "taskq". They...
+           24000  53.29      165.7     144.8 The user wants a production-quality Python library called "taskq". They...
+           24000  15.73     168.41     142.5 The user wants a production-quality Python library called "taskq". Let ...
+           24000  14.68     162.81     147.4 The user wants a production-quality Python library called "taskq". Let ...
+           24000  17.04     165.57       145 The user wants a production-quality Python library called "taskq". Let ...
+           24000  16.66     161.73     148.4 The user wants a production-quality Python library called "taskq". Let ...
+           24000   0.06     166.94     143.8 The user wants a production-quality Python library called "taskq". Let ...
+           24000   0.05     165.33     145.2 The user wants a production-quality Python library called "taskq". Let ...
+           24000   0.07     163.92     146.4 The user wants a production-quality Python library called "taskq". Let ...
+           24000   0.04     164.93     145.5 The user wants a production-quality Python library called "taskq". Let ...
+           24000   0.05     163.99     146.4 The user wants a production-quality Python library called "taskq". Let ...
+           24000   0.04     161.83     148.3 The user wants a production-quality Python library called "taskq". Let ...
+           24000   0.05      166.3     144.3 The user wants a production-quality Python library called "taskq". They...
+           24000   0.04     161.82     148.3 The user wants a production-quality Python library called "taskq". Let ...
+
+
+Average decode speed: 145.7 tok/s   (best run: 148.4 tok/s)
+
+Engine-reported timings (WARM - prompt already cached):
+
+
+PromptTokens     : 134
+PrefillTokPerSec : 188.7
+CompletionTokens : 24000
+DecodeTokPerSec  : 143.6
+CacheHitTokens   : 130
+
+
+
+Engine-reported timings (COLD - nonce defeats prompt cache):
+
+
+PromptTokens     : 165
+PrefillTokPerSec : 562.2
+CompletionTokens : 24000
+DecodeTokPerSec  : 146.7
+CacheHitTokens   : 0
+
+
+
+
+Engine log for this benchmark:
+
+  [strata] done: 350 tokens in 16 s (126.2 tok/s) (stop, cancel=False), expert cache 94.7% hit (+0.5% of the routed experts over PCIe) [request f5244a7e33f4, 2027-01-01 10:31:29]
+  [strata] done: 24000 tokens in 162 s (148.3 tok/s) (length, cancel=False), expert cache 97.1% hit (+0.2% of the routed experts over PCIe) [request f18f99c75bde, 2027-01-01 10:34:11]
+  [strata] done: 24000 tokens in 167 s (143.7 tok/s) (length, cancel=False), expert cache 97.3% hit (+0.1% of the routed experts over PCIe) [request 1f7a0a75d5cd, 2027-01-01 10:36:58]
+  [strata] done: 24000 tokens in 165 s (145.1 tok/s) (length, cancel=False), expert cache 97.3% hit (+0.2% of the routed experts over PCIe) [request d900d93ade60, 2027-01-01 10:39:43]
+  [strata] done: 24000 tokens in 164 s (146.4 tok/s) (length, cancel=False), expert cache 97.3% hit (+0.1% of the routed experts over PCIe) [request 6925748aa26d, 2027-01-01 10:42:27]
+  [strata] done: 24000 tokens in 165 s (145.5 tok/s) (length, cancel=False), expert cache 97.3% hit (+0.2% of the routed experts over PCIe) [request a4df4b1657da, 2027-01-01 10:45:12]
+  [strata] done: 24000 tokens in 164 s (146.3 tok/s) (length, cancel=False), expert cache 97.2% hit (+0.2% of the routed experts over PCIe) [request 73692d4d7da4, 2027-01-01 10:47:56]
+  [strata] done: 24000 tokens in 162 s (148.3 tok/s) (length, cancel=False), expert cache 97.0% hit (+0.2% of the routed experts over PCIe) [request eb36ac061ae4, 2027-01-01 10:50:38]
+  [strata] done: 24000 tokens in 166 s (144.3 tok/s) (length, cancel=False), expert cache 97.2% hit (+0.2% of the routed experts over PCIe) [request f92571efacac, 2027-01-01 10:53:24]
+  [strata] done: 24000 tokens in 162 s (148.3 tok/s) (length, cancel=False), expert cache 97.2% hit (+0.2% of the routed experts over PCIe) [request e77afe04c09d, 2027-01-01 10:56:06]
+  [strata] done: 24000 tokens in 167 s (143.6 tok/s) (length, cancel=False), expert cache 97.3% hit (+0.1% of the routed experts over PCIe) [request 92a5c37576fb, 2027-01-01 10:58:53]
+  [strata] done: 24000 tokens in 164 s (146.7 tok/s) (length, cancel=False), expert cache 97.1% hit (+0.2% of the routed experts over PCIe) [request b4d69d89e119, 2027-01-01 11:01:37]
+
+HWiNFO telemetry: 3163 samples over 3170.1 s -> C:\Users\ME\Documents\Strata\Workspace\telemetry\hw_20270101-100847.csv
+  Derived:
+    gpu_power_peak_w               181.3
+    gpu_temp_peak_c                63.9
+    gpu_hotspot_peak_c             75.3
+    gpu_mem_usage_peak_pct         89.6
+    gpu_mem_ctrl_load_peak_pct     78.0
+    ram_used_peak_mb               25745.0
+    cpu_pkg_power_peak_w           99.0
+    gpu_core_clock_min_load_mhz    2009.2
+    gpu_mem_clock_min_load_mhz     1946.6
+    perf_limit_power_hit_pct       3.2
+    perf_limit_thermal_hit_pct     0.1
+    pcie_correctable_delta         0.0
+    pcie_fatal_delta               0.0
+    pcie_recovery_delta            0.0
+  Per phase (means):
+    cold-timings   n=163   gpu_power_w=165.0, gpu_temp_c=61.78, gpu_core_clock_mhz=2058.94, gpu_mem_clock_mhz=1948.24, gpu_core_load_pct=98.47, cpu_pkg_power_w=90.6, perf_limit_power=0.0, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=72.87, ram_used_mb=23350.39, dram_power_w=1.24
+    run-1          n=165   gpu_power_w=159.53, gpu_temp_c=59.09, gpu_core_clock_mhz=2055.24, gpu_mem_clock_mhz=1948.29, gpu_core_load_pct=97.79, cpu_pkg_power_w=89.39, perf_limit_power=0.01, gpu_mem_usage_pct=89.58, gpu_mem_ctrl_load_pct=72.04, ram_used_mb=25422.25, dram_power_w=1.2
+    run-10         n=165   gpu_power_w=164.81, gpu_temp_c=62.14, gpu_core_clock_mhz=2058.23, gpu_mem_clock_mhz=1948.3, gpu_core_load_pct=98.18, cpu_pkg_power_w=90.77, perf_limit_power=0.0, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=72.73, ram_used_mb=23940.19, dram_power_w=1.25
+    run-11         n=163   gpu_power_w=166.0, gpu_temp_c=62.38, gpu_core_clock_mhz=2059.15, gpu_mem_clock_mhz=1948.24, gpu_core_load_pct=98.59, cpu_pkg_power_w=90.57, perf_limit_power=0.0, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=73.69, ram_used_mb=23903.85, dram_power_w=1.15
+    run-12         n=165   gpu_power_w=166.07, gpu_temp_c=62.47, gpu_core_clock_mhz=2058.17, gpu_mem_clock_mhz=1948.16, gpu_core_load_pct=98.76, cpu_pkg_power_w=90.63, perf_limit_power=0.0, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=73.49, ram_used_mb=23761.52, dram_power_w=1.18
+    run-13         n=164   gpu_power_w=166.22, gpu_temp_c=62.57, gpu_core_clock_mhz=2058.68, gpu_mem_clock_mhz=1948.24, gpu_core_load_pct=98.29, cpu_pkg_power_w=90.9, perf_limit_power=0.0, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=72.92, ram_used_mb=23769.15, dram_power_w=1.19
+    run-14         n=161   gpu_power_w=165.93, gpu_temp_c=62.24, gpu_core_clock_mhz=2058.81, gpu_mem_clock_mhz=1948.17, gpu_core_load_pct=98.57, cpu_pkg_power_w=90.95, perf_limit_power=0.0, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=73.69, ram_used_mb=23578.35, dram_power_w=1.18
+    run-15         n=166   gpu_power_w=166.01, gpu_temp_c=61.93, gpu_core_clock_mhz=2058.77, gpu_mem_clock_mhz=1948.22, gpu_core_load_pct=98.1, cpu_pkg_power_w=90.63, perf_limit_power=0.0, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=71.94, ram_used_mb=23560.63, dram_power_w=1.2
+    run-16         n=162   gpu_power_w=166.03, gpu_temp_c=62.18, gpu_core_clock_mhz=2058.62, gpu_mem_clock_mhz=1948.3, gpu_core_load_pct=98.54, cpu_pkg_power_w=90.83, perf_limit_power=0.0, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=73.56, ram_used_mb=23461.92, dram_power_w=1.21
+    run-2          n=205   gpu_power_w=158.4, gpu_temp_c=60.27, gpu_core_clock_mhz=2049.41, gpu_mem_clock_mhz=1948.29, gpu_core_load_pct=97.73, cpu_pkg_power_w=80.04, perf_limit_power=0.1, gpu_mem_usage_pct=89.59, gpu_mem_ctrl_load_pct=69.65, ram_used_mb=24970.05, dram_power_w=1.24
+    run-3          n=210   gpu_power_w=157.72, gpu_temp_c=59.85, gpu_core_clock_mhz=2049.05, gpu_mem_clock_mhz=1948.23, gpu_core_load_pct=97.67, cpu_pkg_power_w=80.87, perf_limit_power=0.15, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=68.44, ram_used_mb=24770.69, dram_power_w=1.51
+    run-4          n=218   gpu_power_w=156.79, gpu_temp_c=59.44, gpu_core_clock_mhz=2048.4, gpu_mem_clock_mhz=1948.38, gpu_core_load_pct=96.54, cpu_pkg_power_w=83.61, perf_limit_power=0.1, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=64.19, ram_used_mb=24752.98, dram_power_w=2.01
+    run-5          n=184   gpu_power_w=169.29, gpu_temp_c=61.86, gpu_core_clock_mhz=2058.09, gpu_mem_clock_mhz=1948.3, gpu_core_load_pct=97.96, cpu_pkg_power_w=86.57, perf_limit_power=0.03, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=69.68, ram_used_mb=24780.62, dram_power_w=1.22
+    run-6          n=177   gpu_power_w=164.77, gpu_temp_c=61.45, gpu_core_clock_mhz=2058.57, gpu_mem_clock_mhz=1948.26, gpu_core_load_pct=97.77, cpu_pkg_power_w=87.61, perf_limit_power=0.04, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=68.64, ram_used_mb=24616.54, dram_power_w=1.3
+    run-7          n=182   gpu_power_w=164.82, gpu_temp_c=61.76, gpu_core_clock_mhz=2058.66, gpu_mem_clock_mhz=1948.31, gpu_core_load_pct=98.25, cpu_pkg_power_w=86.45, perf_limit_power=0.04, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=71.72, ram_used_mb=24380.77, dram_power_w=1.34
+    run-8          n=178   gpu_power_w=165.32, gpu_temp_c=62.07, gpu_core_clock_mhz=2058.48, gpu_mem_clock_mhz=1948.25, gpu_core_load_pct=98.34, cpu_pkg_power_w=86.38, perf_limit_power=0.03, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=71.61, ram_used_mb=24143.05, dram_power_w=1.22
+    run-9          n=167   gpu_power_w=165.77, gpu_temp_c=62.24, gpu_core_clock_mhz=2058.86, gpu_mem_clock_mhz=1948.23, gpu_core_load_pct=98.68, cpu_pkg_power_w=90.59, perf_limit_power=0.0, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=74.13, ram_used_mb=23960.43, dram_power_w=1.18
+    warm-timings   n=167   gpu_power_w=165.05, gpu_temp_c=61.92, gpu_core_clock_mhz=2058.4, gpu_mem_clock_mhz=1948.18, gpu_core_load_pct=98.11, cpu_pkg_power_w=90.26, perf_limit_power=0.0, gpu_mem_usage_pct=89.6, gpu_mem_ctrl_load_pct=72.07, ram_used_mb=23420.03, dram_power_w=1.23
+    warmup         n=1     gpu_power_w=169.31, gpu_temp_c=58.03, gpu_core_clock_mhz=2066.65, gpu_mem_clock_mhz=1948.22, gpu_core_load_pct=99.0, cpu_pkg_power_w=92.34, perf_limit_power=0.0, gpu_mem_usage_pct=89.58, gpu_mem_ctrl_load_pct=72.0, ram_used_mb=25448.0, dram_power_w=1.25
