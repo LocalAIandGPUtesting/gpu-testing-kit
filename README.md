@@ -125,14 +125,21 @@ For logon re-application you **must** edit `gpu-tune.bat`: the Python/tool/log p
 
 ## What this machine's example shows (RTX 3060 12 GB)
 
-> These numbers come from the original single-run session (n=1 per workload). Treat
-> single-digit-% speed deltas as within noise; reproduce with `--runs 3+`, an idle GPU,
-> and read the min/max spread before quoting them.
+> Headline numbers come from the clean run of 2027-01-01 (`--runs 3`, interleaved
+> order, A/B/A baseline re-check, idle GPU): count 173.4 → 179.1 tok/s, mean power
+> 182.3 → 162.5 W. The re-check landed 0.1% from the first baseline pass — no drift.
+> Prose/code deltas sat inside the re-check's own noise band (+2.9–4.7%), so quote the
+> count row as the headline. Full evidence: `examples/logs/clean-headline-run.log`,
+> `examples/reports/clean_headline_summary.csv`. (An earlier single-run session showed
+> wider gains, +3–7% speed / −9–16% power; treat those as the optimistic bound.)
 
-- **Speed:** +3–7% over stock on code/count/prose/prefill; **power −9 to −16%**;
-  **tokens/joule +13–25%**; hotspot −6 to −10 °C.
+- **Speed (count, n=3):** +3.3% over stock; **power −10.8%** (mean 182.3 → 162.5 W);
+  **tokens/joule +16.0%**; hotspot −5.5 °C. Traces:
+  `examples/charts/power-pattern-clean-baseline.html`,
+  `examples/charts/power-pattern-clean-uv8-2050.html`.
 - **Correctness:** 5/5 known-answer questions at stock *and* at the locked config
-  (both memory offsets tested) — see `examples/logs/qa700-sweep.log` and
+  (both memory offsets tested; the clean run re-confirmed 5/5 at the locked config,
+  speed columns blanked on correctness rows) — see `examples/logs/qa700-sweep.log` and
   `examples/logs/qa-long-newengine-sweep.log`.
 - **Stability:** 53-minute soak, 18 full 24k generations, zero drift, zero crashes —
   `examples/telemetry/hw_20270101-100847.csv`, `examples/charts/power-pattern-soak.html`.
