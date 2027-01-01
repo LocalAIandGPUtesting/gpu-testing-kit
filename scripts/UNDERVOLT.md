@@ -51,6 +51,7 @@ Manual mode (pauses so you apply each setting yourself):
     --mem-tol 300          memory gate tolerance (300 covers the ~200 MHz landing-short)
     --power-limit 187      required PL in W (set per card)
     --runs 3               counting runs per step (the trustworthy speed signal)
+    --realistic-tokens 2000   output allowance for prose/code/decode (default 2000)
     --realistic-runs 2     prose/code runs per step
     --long-runs 1          runs per long-context length
     --long-decode-tokens 1500   decode after a long context (longer averages out draft luck)
@@ -97,6 +98,22 @@ All requests use temperature 0 and seed 1.
   stock, especially long-context prose. Compare against your own same-day baseline,
   never an absolute number. Count outputs and known-answer questions are the
   reliable correctness signal. Similarity is diagnostic only. Every completed counting line must match the expected sequence; a token-limited valid prefix is allowed.
+- **Truncation is recorded, not assumed.** Prose, code and long-context decode
+  responses that hit the token limit are flagged (`truncated` per row;
+  `truncated_runs` and `task_completion` in the summary) and lose comparison
+  eligibility — their raw timings/energies are still preserved. A normally
+  stopped response is not declared correct on its own; only count/QA gates say
+  "verified". The count limit and the one-token prefill are intentional, not
+  truncations. Failed/skipped checks are not verified. Generated code is
+  syntax-checked with `ast.parse` (one complete Markdown code fence allowed),
+  never run. Invalid syntax and unverified termination are diagnostic.
+- **Context targets are estimates.** `--contexts` sizes are requested targets
+  (≈3.3 chars/token estimate). The summary reports the API's actual prompt token
+  counts and flags a `context_mismatch` when any prompt is >10 % off its target;
+  such comparisons stay diagnostic. Missing/partial counts in a candidate
+  or reference also block the requested-context comparison. Mixed or known
+  incompatible cache states are diagnostic; unknown cache state is not
+  assumed cold. Missing token counts stay blank, not zero.
 
 ## Per-card notes
 

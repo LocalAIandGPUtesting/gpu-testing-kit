@@ -30,6 +30,7 @@ Statistical safeguards (kept from v2, acceptance flag corrected):
 See UNDERVOLT.md for usage.
 """
 import argparse
+import ast
 import csv
 import ctypes
 import difflib
@@ -58,6 +59,12 @@ PROMPTS_DIR = LAB / "prompts"
 
 REPORTS = LAB / "reports"
 MODEL = "qwen4-35b-a3b-gsq-rco-iq3_xxs"   # default only; override with --model
+
+# Workloads that represent a realistic task: hitting the token limit means the
+# task was truncated, not completed. Counting (intentional token-limit runs)
+# and prefill-only (intentional 1-token) workloads are excluded.
+REALISTIC_WORKLOADS = ("prose", "code", "longctx_decode")
+CONTEXT_MISMATCH_TOLERANCE = 0.10   # flag when any measured prompt differs >10% from target
 
 
 def _prompt_path(name):
@@ -177,13 +184,21 @@ RUN_FIELDS = [
     "decode_tokens_per_joule", "similarity_vs_baseline", "exact_vs_baseline",
     "known_answer_pass", "flags", "output_file", "telemetry_file", "error",
 ] + CPU_RUN_FIELDS + ["reference_profile", "configured_power_limit_w", "request_gpu_energy_j",
-                      "request_cpu_package_energy_j", "request_telemetry_samples", "count_prefix_pass"]
+                      "request_cpu_package_energy_j", "request_telemetry_samples", "count_prefix_pass",
+                      "truncated", "code_syntax_ok"]
 
 SUMMARY_FIELDS = ["reference_profile", "configured_power_limit_w", "step_status", "recovery_status",
                   "comparison_eligible", "wall_s_median", "wall_s_min", "wall_s_max",
                   "output_tokens_median", "decode_metrics_n",
                   "request_gpu_energy_j_median", "request_gpu_energy_j_n",
-                  "request_cpu_package_energy_j_median", "request_cpu_package_energy_j_n"]
+                  "request_cpu_package_energy_j_median", "request_cpu_package_energy_j_n",
+                  # FIX 1: realistic-response truncation and task-completion status
+                  "truncated_runs", "task_completion", "code_syntax_pass",
+                  # FIX 2: requested vs actual context reporting
+                  "prompt_tokens_min", "prompt_tokens_median", "prompt_tokens_max",
+                  "prompt_reused_max", "prefill_cache_state",
+                  "context_diff_pct", "context_mismatch", "prompt_tokens_n", "prompt_read_median",
+                  "prompt_reused_n"]
 
 
 class StopSweep(Exception):
@@ -245,6 +260,22 @@ def find_tool(explicit):
         if Path(c).exists():
             return c
     return None
+
+
+def generated_python_syntax_ok(text):
+    """Parse Python source, accepting a single complete Markdown code fence."""
+    source = text.replace("\r\n", "\n").strip()
+    fenced = re.fullmatch(r"```(?:python|py)?[ \t]*\n(.*?)\n```[ \t]*", source,
+                          flags=re.IGNORECASE | re.DOTALL)
+    if fenced:
+        source = fenced.group(1)
+    if not source.strip():
+        return False
+    try:
+        ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, OverflowError):
+        return False
+    return True
 
 
 def fnum(x):
@@ -745,6 +776,9 @@ class Sweep:
             row["configured_power_limit_w"] = self.a.power_limit
             row["step_status"] = step_status(name, self.completed_steps, self.failed_steps,
                                              self.a.skip_correctness)
+            if row["workload"] == "count" and row.get("task_completion") == "verified" \
+                    and row["step_status"] != "passed":
+                row["task_completion"] = "unverified"
             row["recovery_status"] = "command-and-power-checked" if self.restore_ok is True else "failed-or-unverified"
             if name in self.failed_steps:
                 row["flags"] = "; ".join(filter(None, [row.get("flags"), self.failed_steps[name]]))
@@ -758,8 +792,47 @@ class Sweep:
             if drift_bad:
                 row["flags"] = "; ".join(filter(None, [row.get("flags"), "baseline drift >3% for workload"]))
             acceptance_bad = "acceptance-drift" in str(row.get("flags", ""))
+            # FIX 1: truncated realistic responses suppress misleading comparisons.
+            # A truncated baseline/recheck reference invalidates every candidate
+            # comparison for that workload; a truncated candidate only suppresses
+            # its own comparison.
+            trunc_bad = row.get("task_completion") == "truncated"
+            ref_trunc = any(ref is not None and ref.get("task_completion") == "truncated"
+                            for ref in (baseline, check))
+            if trunc_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "truncated realistic output"]))
+            if ref_trunc:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "truncated reference output"]))
+            other_incomplete = {"termination-unverified", "invalid-code"}
+            task_bad = row.get("task_completion") in other_incomplete
+            ref_task_bad = any(ref is not None and ref.get("task_completion") in other_incomplete
+                               for ref in (baseline, check))
+            if task_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), row["task_completion"]]))
+            if ref_task_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "incomplete or invalid reference output"]))
+            # Context comparisons require measured target agreement for every
+            # relevant step and reference. Missing/partial evidence is not a pass.
+            has_target = bool(str(row.get("context_target") or "").strip())
+            ctx_bad = has_target and str(row.get("context_mismatch", "")) != "0"
+            ref_ctx_bad = has_target and any(
+                ref is not None and str(ref.get("context_mismatch", "")) != "0"
+                for ref in (baseline, check))
+            if str(row.get("context_mismatch", "")) == "1":
+                row["flags"] = "; ".join(filter(None, [row.get("flags"),
+                                                       "context mismatch >10% vs target"]))
+            if ref_ctx_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "reference context mismatch or missing evidence"]))
+            # Explicit mixed cold/cached inputs or differing known cache states
+            # cannot support a like-for-like context comparison.
+            states = {ref.get("prefill_cache_state") for ref in (row, baseline, check) if ref is not None}
+            cache_bad = has_target and ("mixed" in states or {"cold", "cached"} <= states)
+            if cache_bad:
+                row["flags"] = "; ".join(filter(None, [row.get("flags"), "inconsistent context cache state"]))
             valid = (self.restore_ok is True and row["step_status"] == "passed" and baseline_ok
-                     and check_valid and not drift_bad and not acceptance_bad)
+                     and check_valid and not drift_bad and not acceptance_bad
+                     and not trunc_bad and not ref_trunc and not task_bad and not ref_task_bad
+                     and not ctx_bad and not ref_ctx_bad and not cache_bad)
             row["comparison_eligible"] = int(valid)
             if valid and baseline and (row["decode_metrics_n"] != row["n"]
                                        or baseline["decode_metrics_n"] != baseline["n"]):
@@ -781,6 +854,76 @@ class Sweep:
                 row["wall_s_max"] = r1(max(vals), 3) if vals else ""
             else:
                 row[key + "_n"] = len(vals)
+        self.summarise_task_and_context(row, requests)
+
+    def summarise_task_and_context(self, row, requests):
+        """FIX 1 + FIX 2 per-group reporting, shared by both entry points.
+
+        Missing token information stays unavailable (blank), never zero."""
+        # --- FIX 1: truncation counts, task-completion status, code syntax.
+        workload = requests[0]["workload"]
+        kind = requests[0].get("kind")
+        syntax = [fnum(r.get("code_syntax_ok")) for r in requests]
+        syntax = [v for v in syntax if v in (0, 1)]
+        row["code_syntax_pass"] = ("%d/%d" % (sum(syntax), len(syntax))) if syntax else ""
+        if workload in REALISTIC_WORKLOADS:
+            n_trunc = sum(r.get("finish_reason") == "length" or str(r.get("truncated")) == "1"
+                          for r in requests)
+            row["truncated_runs"] = "%d/%d" % (n_trunc, len(requests))
+            if n_trunc:
+                row["task_completion"] = "truncated"
+            elif not all(r.get("finish_reason") == "stop" for r in requests):
+                row["task_completion"] = "termination-unverified"
+            elif workload == "code" and 0 in syntax:
+                row["task_completion"] = "invalid-code"
+            else:
+                # Normal termination and syntax do not prove correctness.
+                row["task_completion"] = "completed-unverified"
+        elif workload == "count" or kind == "correctness":
+            key = "count_prefix_pass" if workload == "count" else "known_answer_pass"
+            checks = [fnum(r.get(key)) for r in requests]
+            row["task_completion"] = ("failed" if 0 in checks else
+                                      "verified" if all(v == 1 for v in checks) else "unverified")
+        elif kind == "prefill":
+            row["task_completion"] = "not-applicable"
+        else:
+            row["task_completion"] = ""
+        # --- FIX 2: actual prompt tokens, cold vs cached, target discrepancy.
+        ptoks = [fnum(r.get("prompt_tokens")) for r in requests]
+        ptoks = [v for v in ptoks if v is not None and v >= 0]
+        row["prompt_tokens_n"] = len(ptoks)
+        row["prompt_tokens_min"] = int(min(ptoks)) if ptoks else ""
+        row["prompt_tokens_median"] = r1(median(ptoks), 1) if ptoks else ""
+        row["prompt_tokens_max"] = int(max(ptoks)) if ptoks else ""
+        # Preserve integer CSV representation for integral medians.
+        if ptoks and float(median(ptoks)).is_integer():
+            row["prompt_tokens_median"] = int(median(ptoks))
+        read = [fnum(r.get("prompt_read")) for r in requests]
+        read = [v for v in read if v is not None and v >= 0]
+        row["prompt_read_median"] = r1(median(read), 1) if read else ""
+        reused = [fnum(r.get("reused")) for r in requests]
+        reused = [v for v in reused if v is not None and v >= 0]
+        row["prompt_reused_n"] = len(reused)
+        row["prompt_reused_max"] = int(max(reused)) if reused else ""
+        if 0 in reused and any(v > 0 for v in reused):
+            row["prefill_cache_state"] = "mixed"
+        elif len(reused) != len(requests):
+            row["prefill_cache_state"] = "unknown"
+        else:
+            row["prefill_cache_state"] = "cached" if max(reused) > 0 else "cold"
+        target = fnum(requests[0].get("context_target"))
+        if target and target > 0:
+            if ptoks:
+                row["context_diff_pct"] = r1((median(ptoks) - target) / target * 100.0, 1)
+                worst = max(abs(v - target) / target for v in ptoks)
+                if worst > CONTEXT_MISMATCH_TOLERANCE:
+                    row["context_mismatch"] = 1
+                elif len(ptoks) == len(requests):
+                    row["context_mismatch"] = 0
+            if len(ptoks) != len(requests):
+                row["flags"] = "; ".join(filter(None, [row.get("flags"),
+                                                       "prompt token counts unavailable (%d/%d measured)" %
+                                                       (len(ptoks), len(requests))]))
 
     def mem_base_clock(self):
         """Factory base memory clock (the tool's --mem-offset reference).
@@ -1040,10 +1183,23 @@ class Sweep:
             "hit_rate": rec.get("hit_rate", ""), "pcie_share": rec.get("pcie_share", ""),
             "finish_reason": choice.get("finish_reason", ""),
             "reasoning_chars": len(reasoning),
+            # FIX 1: truncation flag for realistic workloads only. Counting runs
+            # and 1-token prefill intentionally hit the token limit; those are
+            # not incomplete tasks, so the flag stays blank for them.
+            "truncated": (int(choice.get("finish_reason") == "length")
+                          if workload in REALISTIC_WORKLOADS and choice.get("finish_reason") in ("stop", "length")
+                          else ""),
             "reference_profile": self.reference_profile(),
             "configured_power_limit_w": self.a.power_limit,
             "request_telemetry_samples": sum(m0 <= r["monotonic_s"] <= m1 for r in sampler.rows),
         })
+        if row["truncated"] == 1:
+            row["flags"] = "; ".join(filter(None, [row.get("flags"), "truncated realistic output"]))
+            self.log("WARNING: %s response reached the token limit (truncated at %s tokens)"
+                     % (workload, otok))
+        # Static check only; accept a single complete Markdown Python fence.
+        if workload == "code" and text.strip():
+            row["code_syntax_ok"] = int(generated_python_syntax_ok(text))
         row["request_gpu_energy_j"] = r1(estimate_energy(sampler.rows, m0, m1, "power_w"), 3)
         row["request_cpu_package_energy_j"] = r1(estimate_energy(sampler.rows, m0, m1, "cpu_pkg_power_w"), 3)
 
@@ -1373,6 +1529,28 @@ class Sweep:
                 r.get("decode_change_pct", ""), r["prefill_tok_s_median"], r.get("prefill_change_pct", ""),
                 r["power_avg_w"], r["power_peak_w"], r["decode_tokens_per_joule"], r["similarity_min"],
                 r["temp_max_c"], r["hotspot_max_c"], r["known_answer_pass"]))
+        trunc = [r for r in out_rows if r.get("task_completion") == "truncated"]
+        if trunc:
+            lines.append("")
+            lines.append("TRUNCATED realistic responses (token limit reached — task not completed;")
+            lines.append("comparisons suppressed, raw timings/energies preserved):")
+            for r in trunc:
+                lines.append("  %-9s %-16s truncated %s runs" % (
+                    r["step"], r["workload"], r.get("truncated_runs", "?")))
+        ctx_rows = [r for r in out_rows if str(r["context_target"]).strip()]
+        if ctx_rows:
+            lines.append("")
+            lines.append("context report — context_target is the ESTIMATED request (~3.3 chars/token,")
+            lines.append("not a tokenizer measurement); actual prompt tokens come from API usage:")
+            for r in ctx_rows:
+                lines.append("  %-16s %-9s target %s | actual prompt tokens min/med/max %s/%s/%s"
+                             " | diff %s%% | mismatch(>10%%) %s | cache %s | reused max %s | prompt evidence %s/%s | new tokens median %s | eligible %s"
+                             % (r["step"], r["workload"], r["context_target"],
+                                r.get("prompt_tokens_min", ""), r.get("prompt_tokens_median", ""),
+                                r.get("prompt_tokens_max", ""), r.get("context_diff_pct", ""),
+                                r.get("context_mismatch", ""), r.get("prefill_cache_state", ""),
+                                r.get("prompt_reused_max", ""), r.get("prompt_tokens_n", ""), r["n"],
+                                r.get("prompt_read_median", ""), r.get("comparison_eligible", "")))
         txt = "\n".join(lines) + "\n"
         (self.out / "undervolt_summary.txt").write_text(txt, encoding="utf-8")
         print("\n" + txt)
@@ -1507,7 +1685,8 @@ def parse_args(argv=None):
     p.add_argument("--long-runs", type=int, default=1, help="long-context runs per length per step")
     p.add_argument("--warmups", type=int, default=1)
     p.add_argument("--count-tokens", type=int, default=6000)
-    p.add_argument("--realistic-tokens", type=int, default=700)
+    p.add_argument("--realistic-tokens", type=int, default=2000,
+                   help="output allowance for prose/code workloads (default 2000; raise only with owner approval if 2000 still truncates)")
     p.add_argument("--qa-tokens", type=int, default=1500)
     p.add_argument("--long-decode-tokens", type=int, default=1500, help="decode length after a long context (longer averages out draft-acceptance luck)")
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 16384, 32768])

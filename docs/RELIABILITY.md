@@ -47,7 +47,7 @@ preserved as historical evidence; results must be reproduced on the new code.
 | reference_profile | Factory-reference request or stock-core reference at the configured memory offset and power limit. |
 | step_status | passed = requested workload completed and correctness gate passed; failed = test stopped in this step; incomplete = step not completed; unverified = QA intentionally skipped. |
 | recovery_status | Reset command/confirmation and power limits checked, or failure/unverified; not a complete hardware readback. |
-| comparison_eligible | 1 only for eligible comparisons with a passed reference and step, successful recovery, no detected workload/acceptance drift, and completed recheck if requested. 0 is diagnostic only; percentage deltas are blanked. Check individual metric availability and sample counts as well. |
+| comparison_eligible | 1 only for eligible comparisons with a passed reference and step, successful recovery, no detected workload/acceptance drift, no truncated output in the candidate, reference or recheck for that workload, no context-size mismatch, and completed recheck if requested. 0 is diagnostic only; percentage deltas are blanked. Check individual metric availability and sample counts as well. |
 | wall_s_median/min/max | Client elapsed time for a single request, from request start until the response is received. Not a whole agent task. Compare like-for-like output lengths. |
 | output_tokens_median | Median response completion tokens, for checking comparable work. |
 | decode_metrics_n | Number of runs with matched engine decode timings. |
@@ -61,6 +61,90 @@ monotonic timestamps; short requests, unavailable sensors and long sampling
 gaps can leave energy blank. Samples also record their offset from request
 start and whether they fall inside the request. Use a wall-socket power meter
 if whole-machine energy is required.
+
+## v0.2 final polish — task completion and context reporting
+
+Two reporting fixes were added after the independent review of the Phase E
+validation data. Both entry points (`undervolt_sweep.py` and `bench_suite.py`)
+produce the new fields through the shared helpers; existing CSV column names
+and meanings are unchanged, and all raw measurements are preserved.
+
+### FIX 1 — truncated realistic responses and task-completion status
+
+The E04 review found that all six realistic code responses had hit the 700-token
+output limit and most failed a Python syntax check, yet the rows were still
+marked comparison-eligible. The long-term objective is measuring *successful
+task completion* time and energy, not only tokens per second, so:
+
+- Realistic workloads (`prose`, `code`, `longctx_decode`) now record a `truncated`
+  flag on each request row when the API reports `finish_reason=length`.
+- The summary reports `truncated_runs` (e.g. `2/2`) and a `task_completion`
+  status per step/workload:
+  - `truncated` — at least one response hit the token limit;
+  - `completed-unverified` — responses ended normally but correctness was not
+    independently verified (`finish_reason=stop` does **not** prove a correct
+    answer; similarity is diagnostic only);
+  - `verified` — every reported QA answer passed its known-answer check, or
+    every measured count prefix passed with the step correctness gate passed;
+  - `failed` / `unverified` — a counting or known-answer check failed or
+    verification was incomplete/skipped;
+  - `termination-unverified` — a realistic response did not report `stop`
+    or `length`; `invalid-code` — a normally stopped code response failed
+    static syntax checking. Both suppress the affected and reference comparisons;
+  - `not-applicable` — task completion does not apply to that workload.
+- Truncated output suppresses that workload's comparison: percentage changes are
+  blanked and the rows become diagnostic, while timing, power, energy and the
+  generated text are all preserved. A truncated candidate makes only *that*
+  candidate ineligible; a truncated baseline (or baseline recheck) makes all
+  candidates for that workload ineligible.
+- The counting benchmark's token limit and the one-token long-context prefill
+  are intentional limits, not truncations, and remain fully eligible.
+- Generated code answers are statically checked with `ast.parse`
+  (`code_syntax_ok` on the request row, `code_syntax_pass` in the summary).
+  A single complete Markdown Python code fence is removed before parsing.
+  Syntax validity does not establish functional correctness. Generated code
+  is never executed.
+- The default realistic output allowance rose from 700 to **2000 tokens** in
+  both entry points; `--realistic-tokens` still overrides it. The longer budget
+  can increase run duration. If 2000 tokens still truncates, report the
+  limitation — do not keep raising the budget without owner approval.
+
+### FIX 2 — requested versus actual context
+
+The E05 review found 2587-token prompts described against a 4096-token target
+(≈37 % short): the context generator estimates ≈3.3 characters per token and
+does not match the model's tokenizer. The estimate is kept (no new tokenizer
+dependency), but the reporting is now truthful:
+
+- `context_target` remains in the data but means the *requested* target.
+- The summary reports the API's actual prompt token counts:
+  `prompt_tokens_min`, `prompt_tokens_median`, `prompt_tokens_max`,
+  `prompt_tokens_n` (number of measured prompts), `prompt_read_median`
+  (newly processed tokens), `prompt_reused_max` and `prompt_reused_n`
+  (maximum reused tokens and number of readings), where the API exposes them;
+  `prefill_cache_state` (`cold`, `cached`, `mixed` or `unknown`),
+  `context_diff_pct` (actual vs requested, percent) and `context_mismatch`
+  (1 when any measured prompt differs from its target by more than 10 %).
+- Missing token-count information stays blank (`""`) plus a
+  `prompt token counts unavailable` flag including usable sample count —
+  never invented zero. A partial group cannot confirm target agreement.
+- A mismatch or missing prompt counts in a candidate, baseline or required
+  recheck keeps raw data but prevents the affected requested-context
+  comparison. Mixed cache states or comparisons of known cold versus cached
+  groups are also diagnostic. Unknown cache state is reported, not assumed
+  cold. An observation at the actual measured context size may be reported
+  separately with these qualifications.
+- Additional context is never silently generated to reach the target.
+  Tokenizer-aware context generation is a future development item.
+
+### Energy scope (unchanged, restated)
+
+GPU plus CPU-package joules are **component energy**, not whole-system
+electricity. CPU-package readings can include other package activity, not
+exclusively AI work. The validated test configuration ran an RTX 3060 headless
+(no monitor) with the Intel iGPU driving a 4K display, while Strata used both
+CPU and GPU resources (CPU-side MoE processing). This documents that validated
+setup, not a requirement for every installation.
 
 ## Software checks (no GPU required)
 

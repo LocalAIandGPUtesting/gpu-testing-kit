@@ -8,7 +8,7 @@ Everything here was developed on a Core Ultra 5 250K Plus + RTX 3060 12 GB, but 
 scripts measure or parameterise per-card values — the numbers below are *this card's*
 outcome, not requirements. New here? Read [docs/QUICKSTART.md](docs/QUICKSTART.md) first.
 
-**v0.2 reliability update:** see [validation and changes](docs/RELIABILITY.md). The Windows hardware-validation checklist must be completed before treating this update as production-ready.
+**v0.2 reliability update:** see [validation and changes](docs/RELIABILITY.md), including the v0.2 final-polish section (truncation detection, task-completion status and accurate context reporting). The Windows hardware-validation checklist must be completed before treating this update as production-ready.
 
 ## What's inside
 
@@ -111,6 +111,44 @@ outcome, not requirements. New here? Read [docs/QUICKSTART.md](docs/QUICKSTART.m
 - `reference_profile` identifies the reference settings; `--factory-baseline` requires a factory power limit and zero memory offset. Clear external locks/tuning first. It requests a reset but cannot read back the complete V/F curve.
 - `step_status` and `comparison_eligible` distinguish completed checks from failed, incomplete or unverified results. See [RELIABILITY.md](docs/RELIABILITY.md) for precise meanings.
 - Summaries include client request duration (median/min/max), output token count and estimated GPU and CPU-package joules. These energy columns use all available request-window samples, not only busy samples; they are not wall-socket energy.
+- **Task completion vs token rate (v0.2 final polish).** Realistic prose, code and
+  long-context decode rows record a `truncated` flag (API `finish_reason=length`);
+  the summary reports `truncated_runs` and a `task_completion` status:
+  `truncated`, `completed-unverified` (finished normally, not independently
+  verified), `verified` (observed count or known-answer checks passed),
+  `failed`, `unverified`, `termination-unverified`, `invalid-code`, or
+  `not-applicable`.
+  Truncated realistic output keeps its raw measurements but loses comparison
+  eligibility; a truncated reference also blocks candidate claims for that
+  workload. The counting token limit and the one-token prefill are intentional,
+  not truncations. Generated code gets a static `ast.parse` check
+  (`code_syntax_ok`; accepts one complete Markdown Python code fence) —
+  generated code is never executed. Other termination or syntax failures
+  also suppress comparisons; similarity remains
+  diagnostic only.
+- **Requested vs actual context (v0.2 final polish).** `context_target` is an
+  *estimated request*, not a measurement (≈3.3 chars/token, no tokenizer
+  dependency). The summary reports the API's actual prompt token counts
+  (`prompt_tokens_min/median/max`, `prompt_tokens_n`, `prompt_read_median`,
+  `prompt_reused_max`, `prompt_reused_n`), the cache state
+  (`prefill_cache_state`: cold/cached/mixed/unknown), the percentage difference from the
+  target (`context_diff_pct`) and a `context_mismatch` flag when any measured
+  prompt differs from its target by more than 10 %. Missing token information
+  stays blank, never invented zero. Missing/partial counts or a >10 %
+  mismatch in the candidate or references keep raw data but mark the
+  requested-context comparison ineligible/diagnostic. Known incompatible
+  cache states are also diagnostic. Tokenizer-aware context
+  generation is a future development item.
+- The realistic output allowance now defaults to **2000 tokens** in both entry
+  points (`--realistic-tokens` still overrides it). A bigger budget can lengthen
+  runs; if output still truncates at 2000, report the limitation instead of
+  growing the budget without owner approval.
+- **Validated test configuration:** the RTX 3060 ran **headless** (no monitor
+  attached) while the Intel iGPU drives the 4K display, and Strata uses both CPU
+  and GPU resources (CPU-side MoE). The GPU + CPU-package energy columns are
+  therefore **component energy, not whole-system electricity** — CPU-package
+  readings may include other package activity, not exclusively AI work. This is
+  the validated setup, not a requirement for every user.
 - Recovery **now resets memory offset to zero**, not the sweep's memory overclock. It checks reset-command success and the unchanged configured/enforced power limits. It cannot reconstruct an arbitrary prior tune.
 - The sweeps and direct NVML tuning tool refuse ambiguous multiple-NVIDIA-GPU systems. HWiNFO telemetry must identify one NVIDIA sensor group; the Intel iGPU will not be used as a substitute.
 

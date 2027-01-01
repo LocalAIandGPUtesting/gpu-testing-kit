@@ -86,12 +86,13 @@ class SweepTest(unittest.TestCase):
                         "--runs", "1", "--warmups", "0", "--skip-realistic", "--skip-long",
                         "--recheck-baseline"]
 
-    def make(self, entry):
+    def make(self, entry, options=None):
+        opts = options if options is not None else self.options
         if entry == "suite":
-            sw = suite.SuiteSweep(suite.parse_args(["undervolt"] + self.options), "undervolt")
+            sw = suite.SuiteSweep(suite.parse_args(["undervolt"] + opts), "undervolt")
             sw.stock_clock = 1900
         else:
-            sw = uv.Sweep(uv.parse_args(self.options))
+            sw = uv.Sweep(uv.parse_args(opts))
         sw.peak_mv = 1080
         sw.base_clock = 1900
         sw.out.mkdir(parents=True, exist_ok=True)
@@ -108,7 +109,8 @@ class SweepTest(unittest.TestCase):
             sw.compute_step_mv()
         return sw
 
-    def fake_request(self, sw, bad_step=None, bad_count=False, bad_qa=False, drift=0):
+    def fake_request(self, sw, bad_step=None, bad_count=False, bad_qa=False, drift=0,
+                     truncated_steps=(), prompt_tokens=None):
         def call(step, messages, max_tokens, workload, kind, ctx, idx, discarded):
             row = dict.fromkeys(uv.RUN_FIELDS, "")
             name = step["name"]
@@ -119,6 +121,21 @@ class SweepTest(unittest.TestCase):
                        busy_samples=2, finish_reason="length", power_avg_w=100.0, draft_accept_rate=.95)
             if workload == "count":
                 return row, "1\n3" if name == bad_step and bad_count else "1\n2\n3"
+            if kind == "prefill":
+                # intentional 1-token prefill: token limit is the design, not truncation
+                if prompt_tokens is not None:
+                    row["prompt_tokens"] = prompt_tokens
+                row["reused"] = 0
+                return row, "p"
+            if workload in uv.REALISTIC_WORKLOADS:
+                fr = "length" if name in truncated_steps else "stop"
+                row["finish_reason"] = fr
+                row["truncated"] = int(fr == "length")
+                if prompt_tokens is not None:
+                    row["prompt_tokens"] = prompt_tokens
+                if workload == "code":
+                    return row, "def f():\n    return 1\n"
+                return row, "Some prose output."
             q = next(q for q in uv.KNOWN_ANSWERS if q["id"] == workload)
             if name == bad_step and bad_qa and workload == "qa_arith":
                 return row, "392"
@@ -290,6 +307,319 @@ class SweepTest(unittest.TestCase):
         sw.locked = True
         with patch.object(uv, "run_cmd", side_effect=[(1, "lock failed"), (0, "curve reset")]):
             self.assertFalse(sw.restore("done"))
+
+    # ---- FIX 1 / FIX 2 regression tests (simulated API; no GPU touched)
+
+    def base_opts(self, extra):
+        return ["--outdir", self.tmp.name, "--steps", "8", "--mem-base", "7501",
+                "--runs", "1", "--warmups", "0", "--recheck-baseline"] + extra
+
+    def run_sweep(self, entry, opts, truncated_steps=(), prompt_tokens=None):
+        sw = self.make(entry, opts)
+        self.fake_request(sw, truncated_steps=truncated_steps, prompt_tokens=prompt_tokens)
+        for st in self.steps_with_check(sw):
+            self.execute_step(sw, st)
+        sw.restore_ok = True
+        return sw
+
+    def test_truncated_code_response_is_flagged(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--realistic-runs", "1", "--skip-long"]),
+                            truncated_steps={"baseline", "uv8", "baseline-check"})
+        rows = self.read_summary(sw)
+        code = [r for r in rows if r["workload"] == "code"]
+        self.assertTrue(code)
+        self.assertTrue(all(r["task_completion"] == "truncated" for r in code))
+        self.assertTrue(all(r["truncated_runs"] == "1/1" for r in code))
+        self.assertTrue(all(r["comparison_eligible"] == "0" for r in code))
+        self.assertTrue(all(r["decode_change_pct"] == "" for r in code))
+        self.assertTrue(any("truncated realistic output" in r["flags"] for r in code))
+        self.assertTrue(all(r["wall_s_median"] == "2.3" for r in code))  # raw data preserved
+        raw = [r for r in sw.rows if r["workload"] == "code"]
+        self.assertTrue(raw and all(str(r["truncated"]) == "1" for r in raw))
+        # the real do_request records a static ast.parse result for generated code
+        sw2 = self.make("standalone", self.base_opts(["--skip-realistic", "--skip-long"]))
+        sw2.strata = Mock()
+        sw2.strata.chat.return_value = {
+            "id": "r2", "choices": [{"message": {"content": "def f(:\n"}, "finish_reason": "length"}],
+            "usage": {"completion_tokens": 5, "prompt_tokens": 20}}
+        sw2.strata.metrics.return_value = {"requests": [
+            {"request_id": "r2", "output_tokens": 5, "decode_tok_s": 100, "decode_ms": 50}]}
+        sampler = Mock()
+        sampler.error = None
+        sampler.rows = [{"monotonic_s": t, "t": 1234 + t, "temp_c": 65, "power_w": 100,
+                         "cpu_pkg_power_w": 20, "core_load_pct": 100, "clock_mhz": 1900,
+                         "mem_clock_real_mhz": 2000} for t in (0, 1, 2)]
+        with patch.object(uv, "Sampler", return_value=sampler), \
+                patch.object(uv.time, "monotonic", side_effect=[0, 2]), \
+                patch.object(uv.time, "sleep"):
+            row, _ = sw2.do_request(sw2.steps[0], [], 10, "code", "decode", None, 1, False)
+        self.assertEqual(row["truncated"], 1)
+        self.assertEqual(row["code_syntax_ok"], 0)
+
+    def test_truncated_prose_response_is_flagged(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--realistic-runs", "1", "--skip-long"]),
+                            truncated_steps={"uv8"})
+        rows = self.read_summary(sw)
+        prose = [r for r in rows if r["workload"] == "prose" and r["step"] == "uv8"]
+        self.assertTrue(prose)
+        self.assertEqual(prose[0]["task_completion"], "truncated")
+        self.assertEqual(prose[0]["truncated_runs"], "1/1")
+        self.assertEqual(prose[0]["comparison_eligible"], "0")
+
+    def test_truncated_longctx_decode_response_is_flagged(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--skip-realistic", "--contexts", "4096",
+                                            "--long-runs", "1"]),
+                            truncated_steps={"baseline", "uv8", "baseline-check"})
+        rows = self.read_summary(sw)
+        dec = [r for r in rows if r["workload"] == "longctx_decode"]
+        self.assertTrue(dec)
+        self.assertTrue(all(r["task_completion"] == "truncated" for r in dec))
+        self.assertTrue(all(r["comparison_eligible"] == "0" for r in dec))
+
+    def test_truncated_candidate_comparison_ineligible(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--realistic-runs", "1", "--skip-long"]),
+                            truncated_steps={"uv8"})
+        rows = self.read_summary(sw)
+        cand = next(r for r in rows if r["workload"] == "code" and r["step"] == "uv8")
+        base = next(r for r in rows if r["workload"] == "code" and r["step"] == "baseline")
+        self.assertEqual(cand["comparison_eligible"], "0")
+        self.assertEqual(cand["decode_change_pct"], "")
+        self.assertEqual(base["comparison_eligible"], "1")
+        self.assertEqual(base["task_completion"], "completed-unverified")
+
+    def test_truncated_baseline_blocks_candidate_claims(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--realistic-runs", "1", "--skip-long"]),
+                            truncated_steps={"baseline"})
+        rows = self.read_summary(sw)
+        cand = next(r for r in rows if r["workload"] == "code" and r["step"] == "uv8")
+        self.assertEqual(cand["comparison_eligible"], "0")
+        self.assertIn("truncated reference output", cand["flags"])
+        self.assertEqual(cand["wall_s_median"], "2.3")  # raw measurement kept
+
+    def test_count_token_limit_stays_valid(self):
+        sw = self.run_sweep("standalone", self.base_opts(["--skip-realistic", "--skip-long"]))
+        rows = self.read_summary(sw)
+        count = next(r for r in rows if r["workload"] == "count" and r["step"] == "uv8")
+        self.assertEqual(count["task_completion"], "verified")
+        self.assertEqual(count["truncated_runs"], "")
+        self.assertEqual(count["comparison_eligible"], "1")
+        raw = [r for r in sw.rows if r["workload"] == "count"]
+        self.assertTrue(all(str(r["truncated"]) == "" for r in raw))
+
+    def test_prefill_one_token_stays_valid(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--skip-realistic", "--contexts", "4096",
+                                            "--long-runs", "1"]),
+                            prompt_tokens=4000)   # within tolerance; the mismatch gate is tested separately
+        rows = self.read_summary(sw)
+        pre = next(r for r in rows if r["workload"] == "longctx_prefill" and r["step"] == "uv8")
+        self.assertEqual(pre["task_completion"], "not-applicable")
+        self.assertEqual(pre["truncated_runs"], "")
+        self.assertEqual(pre["comparison_eligible"], "1")
+        raw = [r for r in sw.rows if r["workload"] == "longctx_prefill"]
+        self.assertTrue(all(str(r["truncated"]) == "" for r in raw))
+
+    def test_stop_is_not_declared_correct(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--realistic-runs", "1", "--skip-long"]))
+        rows = self.read_summary(sw)
+        prose = [r for r in rows if r["workload"] == "prose"]
+        self.assertTrue(prose)
+        self.assertTrue(all(r["task_completion"] == "completed-unverified" for r in prose))
+        self.assertTrue(all(r["task_completion"] != "verified" for r in prose))
+
+    def test_actual_prompt_tokens_in_summary(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--skip-realistic", "--contexts", "4096",
+                                            "--long-runs", "1"]),
+                            prompt_tokens=2587)
+        rows = self.read_summary(sw)
+        dec = next(r for r in rows if r["workload"] == "longctx_decode" and r["step"] == "uv8")
+        pre = next(r for r in rows if r["workload"] == "longctx_prefill" and r["step"] == "uv8")
+        self.assertEqual(dec["prompt_tokens_min"], "2587")
+        self.assertEqual(dec["prompt_tokens_median"], "2587")
+        self.assertEqual(dec["prompt_tokens_max"], "2587")
+        # cold prefill = nothing reused; reported on the prefill row
+        self.assertEqual(pre["prefill_cache_state"], "cold")
+
+    def test_context_mismatch_flag(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--skip-realistic", "--contexts", "4096",
+                                            "--long-runs", "1"]),
+                            prompt_tokens=2587)
+        rows = self.read_summary(sw)
+        dec = next(r for r in rows if r["workload"] == "longctx_decode" and r["step"] == "uv8")
+        self.assertEqual(dec["context_mismatch"], "1")
+        self.assertEqual(float(dec["context_diff_pct"]), -36.8)
+        self.assertEqual(dec["comparison_eligible"], "0")
+        self.assertTrue(any("context mismatch >10% vs target" in f for f in dec["flags"].split("; ")))
+        self.assertEqual(dec["wall_s_median"], "2.3")  # raw data kept, comparison diagnostic
+
+    def test_context_within_tolerance_no_flag(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--skip-realistic", "--contexts", "4096",
+                                            "--long-runs", "1"]),
+                            prompt_tokens=4000)
+        rows = self.read_summary(sw)
+        dec = next(r for r in rows if r["workload"] == "longctx_decode" and r["step"] == "uv8")
+        self.assertEqual(dec["context_mismatch"], "0")
+        self.assertEqual(dec["comparison_eligible"], "1")
+        self.assertEqual(float(dec["context_diff_pct"]), -2.3)
+
+    def test_missing_token_info_is_not_zero(self):
+        sw = self.run_sweep("standalone",
+                            self.base_opts(["--skip-realistic", "--contexts", "4096",
+                                            "--long-runs", "1"]))
+        rows = self.read_summary(sw)
+        dec = next(r for r in rows if r["workload"] == "longctx_decode" and r["step"] == "uv8")
+        self.assertEqual(dec["prompt_tokens_min"], "")
+        self.assertEqual(dec["prompt_tokens_median"], "")
+        self.assertEqual(dec["prompt_tokens_max"], "")
+        self.assertEqual(dec["context_mismatch"], "")
+        self.assertEqual(dec["prefill_cache_state"], "unknown")
+        self.assertTrue(any("prompt token counts unavailable" in f
+                            for f in dec["flags"].split("; ")))
+
+    def test_both_entry_points_produce_new_fields(self):
+        new_cols = ["truncated_runs", "task_completion", "code_syntax_pass",
+                    "prompt_tokens_min", "prompt_tokens_median", "prompt_tokens_max",
+                    "prompt_reused_max", "prefill_cache_state", "context_diff_pct",
+                    "context_mismatch"]
+        for entry in ("suite", "standalone"):
+            with self.subTest(entry=entry):
+                sw = self.run_sweep(entry,
+                                    self.base_opts(["--skip-realistic", "--contexts", "4096",
+                                                   "--long-runs", "1"]),
+                                    prompt_tokens=2587)
+                rows = self.read_summary(sw)
+                for col in new_cols:
+                    self.assertIn(col, rows[0])
+                raw = [r for r in sw.rows if r["workload"] == "longctx_decode"]
+                self.assertTrue(raw)
+                for r in raw:
+                    self.assertIn("truncated", r)
+                    self.assertIn("code_syntax_ok", r)
+
+    def test_recovery_and_correctness_behaviour_unchanged(self):
+        sw = self.run_sweep("suite", self.options)
+        rows = self.read_summary(sw)
+        count = next(r for r in rows if r["workload"] == "count")
+        qa = next(r for r in rows if r["workload"] == "qa_arith")
+        self.assertEqual(count["step_status"], "passed")
+        self.assertEqual(count["comparison_eligible"], "1")
+        self.assertEqual(qa["known_answer_pass"], "1/1")
+        self.assertEqual(count["recovery_status"], "command-and-power-checked")
+        self.assertEqual(count["task_completion"], "verified")
+
+    def test_realistic_tokens_override_works(self):
+        self.assertEqual(uv.parse_args([]).realistic_tokens, 2000)
+        self.assertEqual(uv.parse_args(["--realistic-tokens", "3000"]).realistic_tokens, 3000)
+        self.assertEqual(suite.parse_args(["undervolt"]).realistic_tokens, 2000)
+        self.assertEqual(suite.parse_args(["undervolt", "--realistic-tokens", "3000"])
+                         .realistic_tokens, 3000)
+
+    # Independent review: negative-path reporting must agree with raw evidence.
+    def test_failed_and_skipped_checks_never_claim_verified(self):
+        for entry in ("suite", "standalone"):
+            for bad in ("count", "qa", "skip"):
+                with self.subTest(entry=entry, bad=bad):
+                    opts = self.options + (["--skip-correctness"] if bad == "skip" else [])
+                    sw = self.make(entry, opts)
+                    self.fake_request(sw, bad_step="uv8", bad_count=bad == "count", bad_qa=bad == "qa")
+                    for step in self.steps_with_check(sw):
+                        try:
+                            self.execute_step(sw, step)
+                        except uv.StopSweep as exc:
+                            sw.record_failure(str(exc))
+                            break
+                    sw.restore_ok = True
+                    workload = "qa_arith" if bad == "qa" else "count"
+                    row = next(r for r in self.read_summary(sw) if r["step"] == "uv8" and r["workload"] == workload)
+                    self.assertEqual(row["task_completion"], "unverified" if bad == "skip" else "failed")
+                    self.assertEqual(row["comparison_eligible"], "0")
+
+    def test_context_reference_mismatch_or_missing_blocks_candidate(self):
+        for entry in ("suite", "standalone"):
+            for ref in ("baseline", "baseline-check"):
+                for token_count in (2587, ""):
+                    with self.subTest(entry=entry, ref=ref, token_count=token_count):
+                        sw = self.run_sweep(entry, self.base_opts(["--skip-realistic", "--contexts", "4096"]),
+                                            prompt_tokens=4000)
+                        for r in sw.rows:
+                            if r["step"] == ref and r["workload"].startswith("longctx"):
+                                r["prompt_tokens"] = token_count
+                        rows = self.read_summary(sw)
+                        for r in rows:
+                            if r["workload"].startswith("longctx"):
+                                self.assertEqual(r["comparison_eligible"], "0")
+                            if r["workload"] == "count":
+                                self.assertEqual(r["comparison_eligible"], "1")
+
+    def test_partial_context_evidence_and_mixed_cache(self):
+        for entry in ("suite", "standalone"):
+            sw = self.run_sweep(entry, self.base_opts(["--skip-realistic", "--contexts", "4096", "--long-runs", "2"]),
+                                prompt_tokens=4000)
+            for r in sw.rows:
+                if r["step"] == "uv8" and r["workload"] == "longctx_prefill" and r["run_index"] == 2:
+                    r["prompt_tokens"] = ""
+                    r["reused"] = 300
+            row = next(r for r in self.read_summary(sw) if r["step"] == "uv8" and r["workload"] == "longctx_prefill")
+            self.assertEqual(row["prompt_tokens_n"], "1")
+            self.assertEqual(row["prompt_tokens_min"], "4000")
+            self.assertEqual(row["context_mismatch"], "")
+            self.assertEqual(row["prefill_cache_state"], "mixed")
+            self.assertEqual(row["comparison_eligible"], "0")
+
+    def test_context_cache_mismatch_is_diagnostic(self):
+        for entry in ("suite", "standalone"):
+            sw = self.run_sweep(entry, self.base_opts(["--skip-realistic", "--contexts", "4096"]),
+                                prompt_tokens=4000)
+            for r in sw.rows:
+                if r["step"] == "uv8" and r["workload"] == "longctx_prefill":
+                    r["reused"] = 100
+                    r["prompt_read"] = 3900
+            row = next(r for r in self.read_summary(sw) if r["step"] == "uv8" and r["workload"] == "longctx_prefill")
+            self.assertEqual(row["prefill_cache_state"], "cached")
+            self.assertEqual(float(row["prompt_read_median"]), 3900)
+            self.assertEqual(row["comparison_eligible"], "0")
+            self.assertIn("inconsistent context cache state", row["flags"])
+
+    def test_fenced_python_static_check(self):
+        self.assertTrue(uv.generated_python_syntax_ok("```python\nprint(1)\n```"))
+        self.assertTrue(uv.generated_python_syntax_ok("```python\r\nprint(1)\r\n```"))
+        self.assertTrue(uv.generated_python_syntax_ok("def f():\n    return 1"))
+        self.assertFalse(uv.generated_python_syntax_ok("```python\nprint(1)"))
+        self.assertFalse(uv.generated_python_syntax_ok("```python\nprint(\n```"))
+        self.assertFalse(uv.generated_python_syntax_ok(""))
+
+    def test_invalid_code_and_unknown_termination_block_comparisons(self):
+        for entry in ("suite", "standalone"):
+            sw = self.run_sweep(entry, self.base_opts(["--skip-long", "--realistic-runs", "1"]))
+            for r in sw.rows:
+                if r["step"] == "uv8" and r["workload"] == "code":
+                    r["code_syntax_ok"] = 0
+                if r["step"] == "baseline" and r["workload"] == "prose":
+                    r["finish_reason"] = ""
+            rows = self.read_summary(sw)
+            code = next(r for r in rows if r["step"] == "uv8" and r["workload"] == "code")
+            self.assertEqual(code["task_completion"], "invalid-code")
+            self.assertEqual(code["comparison_eligible"], "0")
+            prose = [r for r in rows if r["workload"] == "prose"]
+            self.assertTrue(all(r["comparison_eligible"] == "0" for r in prose))
+            self.assertEqual(next(r for r in prose if r["step"] == "baseline")["task_completion"], "termination-unverified")
+
+    def test_missing_context_counts_are_not_eligible(self):
+        for entry in ("suite", "standalone"):
+            sw = self.run_sweep(entry, self.base_opts(["--skip-realistic", "--contexts", "4096"]))
+            rows = [r for r in self.read_summary(sw) if r["workload"].startswith("longctx")]
+            self.assertTrue(rows)
+            self.assertTrue(all(r["context_mismatch"] == "" and r["comparison_eligible"] == "0" for r in rows))
+
 
 
 if __name__ == "__main__":

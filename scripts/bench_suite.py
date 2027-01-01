@@ -594,6 +594,28 @@ class SuiteSweep(uv.Sweep):
                 r.get("decode_change_pct", ""), r["prefill_tok_s_median"], r.get("prefill_change_pct", ""),
                 r["power_avg_w"], r["power_peak_w"], r["decode_tokens_per_joule"], r["clock_median_mhz"],
                 r["mem_clock_eff_median_mhz"], r["similarity_min"], r["hotspot_max_c"], r["known_answer_pass"]))
+        trunc = [r for r in final if r.get("task_completion") == "truncated"]
+        if trunc:
+            lines.append("")
+            lines.append("TRUNCATED realistic responses (token limit reached — task not completed;")
+            lines.append("comparisons suppressed, raw timings/energies preserved):")
+            for r in trunc:
+                lines.append("  %-16s %-9s truncated %s runs" % (
+                    r["workload"], r["step"], r.get("truncated_runs", "?")))
+        ctx_rows = [r for r in final if str(r["context_target"]).strip()]
+        if ctx_rows:
+            lines.append("")
+            lines.append("context report — context_target is the ESTIMATED request (~3.3 chars/token,")
+            lines.append("not a tokenizer measurement); actual prompt tokens come from API usage:")
+            for r in ctx_rows:
+                lines.append("  %-16s %-9s target %s | actual prompt tokens min/med/max %s/%s/%s"
+                             " | diff %s%% | mismatch(>10%%) %s | cache %s | reused max %s | prompt evidence %s/%s | new tokens median %s | eligible %s"
+                             % (r["step"], r["workload"], r["context_target"],
+                                r.get("prompt_tokens_min", ""), r.get("prompt_tokens_median", ""),
+                                r.get("prompt_tokens_max", ""), r.get("context_diff_pct", ""),
+                                r.get("context_mismatch", ""), r.get("prefill_cache_state", ""),
+                                r.get("prompt_reused_max", ""), r.get("prompt_tokens_n", ""), r["n"],
+                                r.get("prompt_read_median", ""), r.get("comparison_eligible", "")))
         txt = "\n".join(lines) + "\n"
         (self.out / "suite_summary.txt").write_text(txt, encoding="utf-8")
         print("\n" + txt)
@@ -757,7 +779,8 @@ def parse_args(argv):
     p.add_argument("--long-runs", type=int, default=1)
     p.add_argument("--warmups", type=int, default=1)
     p.add_argument("--count-tokens", type=int, default=6000)
-    p.add_argument("--realistic-tokens", type=int, default=700)
+    p.add_argument("--realistic-tokens", type=int, default=2000,
+                   help="output allowance for prose/code workloads (default 2000; raise only with owner approval if 2000 still truncates)")
     p.add_argument("--qa-tokens", type=int, default=1500)
     p.add_argument("--long-decode-tokens", type=int, default=1500, help="decode length after a long context (longer averages out draft luck)")
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 16384, 32768])

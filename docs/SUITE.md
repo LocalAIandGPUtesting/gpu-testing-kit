@@ -65,6 +65,14 @@ QA speed blanked, per-workload acceptance-drift flags), `outputs/`, `telemetry/`
 
 - The summary's statistical safeguards (min/max spread, QA blanking,
   acceptance-drift flag, drift warning) match the standalone sweep.
+- The v0.2 final-polish fields are produced by **both** entry points
+  identically: the per-request `truncated` / `code_syntax_ok` columns, and the
+  summary's `truncated_runs`, `task_completion`, `code_syntax_pass`,
+  `prompt_tokens_min/median/max`, `prompt_tokens_n`, `prompt_read_median`,
+  `prompt_reused_max`, `prompt_reused_n`, `prefill_cache_state`,
+  `context_diff_pct` and `context_mismatch`. Realistic output allowance
+  defaults to 2000 tokens here too (`--realistic-tokens` overrides it). See
+  [RELIABILITY.md](RELIABILITY.md) for definitions.
 - `bench_suite.py sidecar` dispatches to a separate `sidecar_bench.py` (NPU/iGPU
   work) that is **not part of this kit** — it's external to the GPU-tuning path.
 - See [RELIABILITY.md](RELIABILITY.md) for new validity fields, request energy estimates, and validation procedure.
