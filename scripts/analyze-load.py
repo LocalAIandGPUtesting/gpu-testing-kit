@@ -27,15 +27,18 @@ def main():
         load_thr = float(sys.argv[sys.argv.index("--load") + 1])
 
     rows = list(csv.DictReader(open(src, encoding="utf-8")))
-    t0 = f(rows[0], "epoch_ms")
-    xs = [(f(r, "epoch_ms") - t0) / 1000.0 for r in rows]
+    if not rows:
+        print("no rows in %s" % src)
+        return
+    t0 = f(rows[0], "epoch_ms") or 0.0
+    xs = [((f(r, "epoch_ms") or t0) - t0) / 1000.0 for r in rows]
 
     def col(key):
         return [f(r, key) for r in rows]
 
     load = col("gpu_core_load_pct")
     power = col("gpu_power_w")
-    hot = [l >= load_thr for l in load]
+    hot = [(l is not None and l >= load_thr) for l in load]
 
     working = [p for p, h in zip(power, hot) if h]
     idle = [p for p, h in zip(power, hot) if not h]

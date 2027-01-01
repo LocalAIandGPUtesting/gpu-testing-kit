@@ -1,4 +1,4 @@
-"""Read HWiNFO64 shared-memory sensor readings (sensors window, live).
+r"""Read HWiNFO64 shared-memory sensor readings (sensors window, live).
 
 Section Global\HWiNFO_SENS_SM2. Layout reverse-engineered empirically on
 this machine (HWiNFO 8.60-6120); both known signatures accepted ("HWiS"
@@ -24,11 +24,12 @@ import platform
 import struct
 from ctypes import wintypes
 
-_k32 = ctypes.windll.kernel32
-_k32.OpenFileMappingW.restype = wintypes.HANDLE
-_k32.MapViewOfFile.restype = ctypes.c_void_p
-_k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
-_k32.CloseHandle.argtypes = [wintypes.HANDLE]
+_k32 = ctypes.windll.kernel32 if platform.system() == "Windows" else None
+if _k32 is not None:
+    _k32.OpenFileMappingW.restype = wintypes.HANDLE
+    _k32.MapViewOfFile.restype = ctypes.c_void_p
+    _k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
 _PRW = 0x04
 
 _MAP_NAMES = ["Global\\HWiNFO_SENS_SM2", "Local\\HWiNFO_SENS_SM2"]

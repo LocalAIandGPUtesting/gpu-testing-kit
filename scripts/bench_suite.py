@@ -4,7 +4,7 @@ r"""bench_suite.py - Strata GPU tuning benchmark suite.
 Sweeps:
   undervolt  stock voltage, then core voltage -5/-10/-15 % (same as undervolt_sweep.py)
   memory     memory offsets 0, +100, +200, +300, +400, +500, +700, core stock
-  core       core clocks 1500, 1650, 1800, 1950, 2050 MHz, memory +500
+  core       core clocks 1500, 1650, 1800, 1950, 2050 MHz, memory at --mem-offset
 
 All sweeps reuse the workloads, telemetry, correctness checks and output
 format of undervolt_sweep.py (imported, not modified).
@@ -63,13 +63,13 @@ class SuiteSweep(uv.Sweep):
 
     def oc_cmd(self, mhz):
         return [self.tool_name(), "--mv", str(self.peak_mv or 1081), "--mhz", str(int(mhz)),
-                "--mem-offset", "500", "--no-persist"]
+                "--mem-offset", str(self.a.mem_offset), "--no-persist"]
 
     def lock_cmd(self, mhz):
         return ["nvidia-smi", "-lgc", "%d,%d" % (int(mhz), int(mhz))]
 
     def restore_cmd(self):
-        return self.mem_cmd(500)
+        return self.mem_cmd(self.a.mem_offset)
 
     # ---- steps
     def make_steps(self):
@@ -117,17 +117,17 @@ class SuiteSweep(uv.Sweep):
 
     def step_desc(self, st):
         if st["kind"] == "uv_base":
-            return "stock voltage, memory +500: " + self.cmd_str(self.restore_cmd())
+            return "stock voltage, memory +%d: " % self.a.mem_offset + self.cmd_str(self.restore_cmd())
         if st["kind"] == "uv":
             mv = st["mv"] if st["mv"] else "peak*%.2f" % (1 + st["pct"] / 100.0)
-            return "cap %s mV @ %s MHz, memory +500%s" % (
-                mv, self.base_clock or "~1950",
+            return "cap %s mV @ %s MHz, memory +%d%s" % (
+                mv, self.base_clock or "~1950", self.a.mem_offset,
                 (": " + self.cmd_str(self.tune_cmd(st["mv"], self.base_clock or 1950))) if st["mv"] else " (mV filled in from the reference probe)")
         if st["kind"] == "mem":
             return "memory +%d (expect ~%d MHz), core stock: %s" % (
-                st["mem_offset"], 7501 + st["mem_offset"], self.cmd_str(self.mem_cmd(st["mem_offset"])))
+                st["mem_offset"], self.mem_base_clock() + st["mem_offset"], self.cmd_str(self.mem_cmd(st["mem_offset"])))
         if st["kind"] == "core_base":
-            return "stock core clock (unlocked), stock voltage, memory +500: %s" % self.cmd_str(self.restore_cmd())
+            return "stock core clock (unlocked), stock voltage, memory +%d: %s" % (self.a.mem_offset, self.cmd_str(self.restore_cmd()))
         if st["kind"] == "core":
             c = st["clock"]
             stock = self.stock_clock
@@ -170,15 +170,17 @@ class SuiteSweep(uv.Sweep):
         if self.sweep == "memory":
             L.append("  core: stock voltage and clock; memory offsets: %s" % [s["mem_offset"] for s in steps])
         if self.sweep == "core":
-            L.append("  memory +500 throughout; clocks: %s plus an unlocked stock baseline" % a.core_clocks)
+            L.append("  memory +%d throughout; clocks: %s plus an unlocked stock baseline" % (a.mem_offset, a.core_clocks))
             L.append("  clocks <= stock: nvidia-smi -lgc <c>,<c>; clocks > stock: overclock via --mv <peak> --mhz <c>")
             L.append("  busy-sample clock filter: max(900, %.2f x target clock)" % a.busy_clock_frac)
-        L.append("  reference probe first (stock voltage, memory +500, no benchmark rows) to measure peak voltage and stock core clock")
+        L.append("  reference probe first (stock voltage, memory +%d, no benchmark rows) to measure peak voltage and stock core clock" % a.mem_offset)
         L.append("  step order (%s): %s" % (a.order, " -> ".join(s["name"] for s in ordered)))
+        if a.recheck_baseline:
+            L.append("  + baseline-check: stock again at the very end (A/B/A drift control)")
         for s in ordered:
             L.append("    %-10s %s" % (s["name"], self.step_desc(s)))
         L.append("  restore at end / on error: release core clock lock (nvidia-smi -rgc) if set, "
-                 "stock voltage/clock, memory +500: %s" % self.cmd_str(self.restore_cmd()))
+                 "stock voltage/clock, memory +%d: %s" % (a.mem_offset, self.cmd_str(self.restore_cmd())))
         L.append("  per step: %d discarded warmup; count x %d%s%s%s" % (
             a.warmups, a.runs,
             "" if a.skip_realistic else "; prose x %d; code x %d" % (a.realistic_runs, a.realistic_runs),
@@ -194,15 +196,15 @@ class SuiteSweep(uv.Sweep):
     # ---- reference probe
     def reference_probe(self):
         a = self.a
-        self.log("=== reference probe (stock voltage, memory +500) ===")
+        self.log("=== reference probe (stock voltage, memory +%d) ===" % a.mem_offset)
         if a.manual:
-            self.manual_pause("Set core voltage/clock to STOCK, memory +500, power limit %d W." % a.power_limit)
+            self.manual_pause("Set core voltage/clock to STOCK, memory +%d, power limit %d W." % (a.mem_offset, a.power_limit))
             self.tuned = True
         else:
-            self.apply_tool(self.restore_cmd(), "reference: stock + memory +500")
+            self.apply_tool(self.restore_cmd(), "reference: stock + memory +%d" % a.mem_offset)
         self.check_power_limit("reference")
         saved = a.busy_clock
-        a.busy_clock = 1800.0
+        a.busy_clock = 900.0   # low floor so slower cards still yield busy samples in the probe
         try:
             v = self.verify_under_load("reference", None, None)
         finally:
@@ -241,7 +243,7 @@ class SuiteSweep(uv.Sweep):
             return
         self.release_lock("before " + st["name"])
         if k in ("uv_base", "core_base"):
-            self.apply_tool(self.restore_cmd(), "%s: stock voltage/clock + memory +500" % st["name"])
+            self.apply_tool(self.restore_cmd(), "%s: stock voltage/clock + memory +%d" % (st["name"], a.mem_offset))
         elif k == "uv":
             if st["mv"] is None:
                 st["mv"] = int(round(self.peak_mv * (1 + st["pct"] / 100.0)))
@@ -252,8 +254,8 @@ class SuiteSweep(uv.Sweep):
                             "apply %s: memory +%d, core stock" % (st["name"], st["mem_offset"]))
         elif k == "core":
             c = st["clock"]
-            # start from stock curve + memory +500 (clears any previous overclock)
-            self.apply_tool(self.restore_cmd(), "%s: reset to stock curve + memory +500" % st["name"])
+            # start from stock curve + the configured memory offset (clears any previous overclock)
+            self.apply_tool(self.restore_cmd(), "%s: reset to stock curve + memory +%d" % (st["name"], a.mem_offset))
             if c <= self.stock_clock:
                 cmd = self.lock_cmd(c)
                 self.log("lock core clock %d MHz: %s" % (c, self.cmd_str(cmd)))
@@ -269,9 +271,10 @@ class SuiteSweep(uv.Sweep):
                 self.apply_tool(self.oc_cmd(c), "overclock core to %d MHz at %d mV" % (c, self.peak_mv))
 
     def expected_mem(self, st):
+        base = self.mem_base_clock()
         if st["kind"] == "mem":
-            return 7501 + st["mem_offset"]
-        return 8001
+            return base + st["mem_offset"]
+        return base + self.a.mem_offset   # core/undervolt sweeps hold memory at --mem-offset
 
     def target_core(self, st):
         if st["kind"] == "core":
@@ -294,7 +297,7 @@ class SuiteSweep(uv.Sweep):
                                % (len(rows), self.a.busy_load, round(self.a.busy_clock)))
         mem_real = uv.median([uv.fnum(r.get("mem_clock_real_mhz")) for r in rows])
         smi_mem = uv.smi_query(["clocks.current.memory"])[0]
-        eff = mem_real * 4 if mem_real else None
+        eff = mem_real * self.a.mem_clock_factor if mem_real else None
         expect = self.expected_mem(st)
         volt = [uv.fnum(r.get("voltage_v")) for r in rows if uv.fnum(r.get("voltage_v")) is not None]
         clk = uv.median([uv.fnum(r.get("clock_mhz")) for r in rows])
@@ -367,9 +370,10 @@ class SuiteSweep(uv.Sweep):
             if hard:
                 raise uv.StopSweep("implausible output in %s/%s: %s" % (name, workload, "; ".join(hard)))
             sim = uv.fnum(row["similarity_vs_baseline"])
-            if kind == "decode" and sim is not None and sim < a.abort_similarity:
-                raise uv.StopSweep("output diverged strongly from baseline (similarity %s) in %s/%s - "
-                                   "possible instability" % (row["similarity_vs_baseline"], name, workload))
+            sim_thr = a.abort_similarity_long if workload == "longctx_decode" else a.abort_similarity
+            if kind == "decode" and sim is not None and sim < sim_thr:
+                raise uv.StopSweep("output diverged strongly from baseline (similarity %s < %s) in %s/%s - "
+                                   "possible instability" % (row["similarity_vs_baseline"], sim_thr, name, workload))
             return row
 
         for i in range(1, a.runs + 1):
@@ -411,10 +415,10 @@ class SuiteSweep(uv.Sweep):
         row["order_index"] = step.get("order_index", "")
         if step.get("kind") == "mem":
             row["mem_offset_target"] = step["mem_offset"]
-            row["mem_target_mhz"] = 7501 + step["mem_offset"]
+            row["mem_target_mhz"] = self.mem_base_clock() + step["mem_offset"]
         else:
-            row["mem_offset_target"] = 500
-            row["mem_target_mhz"] = 8001
+            row["mem_offset_target"] = self.a.mem_offset
+            row["mem_target_mhz"] = self.mem_base_clock() + self.a.mem_offset
         row["busy_clock_min_mhz"] = round(self.a.busy_clock)
         if step.get("kind") == "core":
             row["core_target_mhz"] = step["clock"]
@@ -469,7 +473,8 @@ class SuiteSweep(uv.Sweep):
                 continue
             groups.setdefault((r["step"], r["workload"], str(r["context_target"])), []).append(r)
         fields = ["sweep", "step", "step_pct", "target_mv", "workload", "kind", "context_target", "n",
-                  "decode_tok_s_median", "decode_change_pct", "prefill_tok_s_median",
+                  "decode_tok_s_median", "decode_tok_s_min", "decode_tok_s_max", "decode_change_pct",
+                  "prefill_tok_s_median",
                   "prefill_change_pct", "power_avg_w", "power_peak_w", "power_change_pct",
                   "nvvdd_avg_w", "decode_tokens_per_joule", "tpj_change_pct",
                   "voltage_avg_v", "clock_median_mhz", "effective_clock_avg_mhz",
@@ -481,6 +486,7 @@ class SuiteSweep(uv.Sweep):
                   "cpu_pkg_power_avg_w", "cpu_pkg_power_peak_w",
                   "cpu_pkg_temp_max_c", "ram_used_avg_mb"]
         base, out_rows = {}, []
+        base_acc = {}
         order = [s["name"] for s in self.steps]
 
         def mx(rs, k):
@@ -492,7 +498,8 @@ class SuiteSweep(uv.Sweep):
 
         for (step, wl, ctx), rs in sorted(groups.items(), key=lambda kv: (
                 kv[0][1], kv[0][2], order.index(kv[0][0]) if kv[0][0] in order else 99)):
-            dec = uv.median(col(rs, "decode_tok_s"))
+            decs = [x for x in col(rs, "decode_tok_s") if x is not None]
+            dec = uv.median(decs)
             pre = uv.median(col(rs, "prefill_tok_s"))
             pw = uv.mean(col(rs, "power_avg_w"))
             tpj = uv.median(col(rs, "decode_tokens_per_joule"))
@@ -501,7 +508,10 @@ class SuiteSweep(uv.Sweep):
             row = {"sweep": self.sweep, "step": step, "step_pct": rs[0]["step_pct"],
                    "target_mv": rs[0]["target_mv"], "workload": wl, "kind": rs[0]["kind"],
                    "context_target": ctx, "n": len(rs),
-                   "decode_tok_s_median": uv.r1(dec), "prefill_tok_s_median": uv.r1(pre),
+                   "decode_tok_s_median": uv.r1(dec),
+                   "decode_tok_s_min": uv.r1(min(decs)) if decs else "",
+                   "decode_tok_s_max": uv.r1(max(decs)) if decs else "",
+                   "prefill_tok_s_median": uv.r1(pre),
                    "power_avg_w": uv.r1(pw), "power_peak_w": uv.r1(mx(rs, "power_peak_w")),
                    "nvvdd_avg_w": uv.r1(uv.mean(col(rs, "nvvdd_avg_w"))),
                    "decode_tokens_per_joule": uv.r1(tpj, 3),
@@ -526,6 +536,14 @@ class SuiteSweep(uv.Sweep):
                    "flags": "; ".join(sorted(set(f for r in rs for f in str(r["flags"]).split("; ") if f)))}
             if step == "baseline":
                 base[(wl, ctx)] = (dec, pre, pw, tpj)
+                accs = [x for x in col(rs, "draft_accept_rate") if x is not None]
+                if accs:
+                    base_acc[(wl, ctx)] = uv.mean(accs)
+            if rs[0]["kind"] == "correctness":
+                # short known-answer runs: speed figures are noise, not signal
+                for k in ("decode_tok_s_median", "decode_tok_s_min", "decode_tok_s_max",
+                          "decode_change_pct", "prefill_tok_s_median", "prefill_change_pct"):
+                    row[k] = ""
             out_rows.append((row, (wl, ctx), dec, pre, pw, tpj))
         final = []
         for row, key, dec, pre, pw, tpj in out_rows:
@@ -536,6 +554,22 @@ class SuiteSweep(uv.Sweep):
                 row["power_change_pct"] = uv.r1(uv.pct_change(pw, b[2]))
                 row["tpj_change_pct"] = uv.r1(uv.pct_change(tpj, b[3]))
             final.append(row)
+        # acceptance-drift flag, per workload/context (vs that workload's own baseline)
+        for row in final:
+            rate = uv.fnum(row.get("draft_accept_rate"))
+            ba = base_acc.get((row["workload"], row["context_target"]))
+            if rate is not None and ba is not None and row.get("kind") == "decode" \
+                    and abs(rate - ba) > 0.03:
+                row["flags"] = "; ".join([x for x in [row["flags"],
+                    "acceptance-drift vs baseline (%+.3f)" % (rate - ba)] if x])
+        # A/B/A drift control: warn if the end-of-session stock re-run moved
+        for row in final:
+            if row["step"] == "baseline-check":
+                ch = uv.fnum(row.get("decode_change_pct"))
+                if ch is not None and abs(ch) > 3.0:
+                    self.log("DRIFT WARNING: %s baseline-check decode is %+.1f%% from baseline - "
+                             "session may be drift-contaminated; treat the deltas with care"
+                             % (row["workload"], ch))
         path = self.out / "suite_summary.csv"
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fields)
@@ -616,8 +650,11 @@ class SuiteSweep(uv.Sweep):
             self.log("WARNING: HWiNFO sensors not found: %s" % ", ".join(missing))
             if "voltage_v" in missing and self.peak_mv is None:
                 raise uv.StopSweep("GPU core voltage sensor not found and no --peak-mv given")
-        self.strata = uv.Strata()
+        self.strata = uv.Strata(a.model, a.api_url, a.api_key)
         uv.Sampler.mapping_template = dict(probe.mapping)
+        self.log("model: %s | memory base: %.0f MHz (x%g factor)"
+                 % (self.strata.model, self.mem_base_clock(), a.mem_clock_factor))
+        self.idle_check()
         try:
             cpu_missing = probe.cpu_missing()
             self.log("CPU telemetry (HWiNFO): %s" % ("all sensors found" if not cpu_missing
@@ -630,7 +667,7 @@ class SuiteSweep(uv.Sweep):
         atexit.register(self.restore, "process exit")
         status = "completed"
         try:
-            # Always start with a short reference probe (stock voltage, memory +500)
+            # Always start with a short reference probe (stock voltage, memory at --mem-offset)
             # so the peak voltage and stock core clock are known before any step,
             # whatever the step order. It records no benchmark rows.
             self.reference_probe()
@@ -641,6 +678,13 @@ class SuiteSweep(uv.Sweep):
                 self.log(ln)
             for st in self.order_steps(steps):
                 self.run_step(st)
+            if a.recheck_baseline:
+                kind = {"memory": "mem", "core": "core_base"}.get(self.sweep, "uv_base")
+                rc = {"name": "baseline-check", "pct": 0, "mv": None, "kind": kind}
+                if kind == "mem":
+                    rc["mem_offset"] = 0
+                self.log("=== end-of-session stock re-run (drift check) ===")
+                self.run_step(rc)
         except KeyboardInterrupt:
             status = "interrupted (Ctrl+C)"
             self.log(status)
@@ -668,12 +712,17 @@ def parse_args(argv):
     p.add_argument("--manual", action="store_true")
     p.add_argument("--tool")
     p.add_argument("--allow-afterburner", action="store_true")
+    p.add_argument("--model", default=uv.MODEL, help="model id served by the API")
+    p.add_argument("--api-url", default=None, help="override the auto-discovered Strata API url")
+    p.add_argument("--api-key", default=None, help="override the auto-discovered API key")
     p.add_argument("--order", choices=["sequential", "interleaved", "random"], default="sequential")
     p.add_argument("--order-seed", type=int, default=1)
     p.add_argument("--steps", type=int, nargs="+", default=[5, 10, 15])
     p.add_argument("--peak-mv", type=int, default=None)
     p.add_argument("--core-mhz", type=int, default=None)
     p.add_argument("--mem-offset", type=int, default=500)
+    p.add_argument("--mem-base", type=int, default=None, help="factory base memory clock MHz (default: queried from card)")
+    p.add_argument("--mem-clock-factor", type=float, default=4.0, help="HWiNFO real->effective memory factor (4 on GDDR6)")
     p.add_argument("--mem-offsets", type=int, nargs="+", default=[0, 100, 200, 300, 400, 500, 700])
     p.add_argument("--core-clocks", type=int, nargs="+", default=[1500, 1650, 1800, 1950, 2050])
     p.add_argument("--busy-clock-frac", type=float, default=0.85)
@@ -687,7 +736,7 @@ def parse_args(argv):
     p.add_argument("--count-tokens", type=int, default=6000)
     p.add_argument("--realistic-tokens", type=int, default=700)
     p.add_argument("--qa-tokens", type=int, default=1500)
-    p.add_argument("--long-decode-tokens", type=int, default=400)
+    p.add_argument("--long-decode-tokens", type=int, default=1500, help="decode length after a long context (longer averages out draft luck)")
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 16384, 32768])
     p.add_argument("--max-context", type=int, default=131072)
     p.add_argument("--skip-realistic", action="store_true")
@@ -697,14 +746,17 @@ def parse_args(argv):
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--settle", type=float, default=5.0)
     p.add_argument("--verify-seconds", type=float, default=25.0)
-    p.add_argument("--mem-tol", type=float, default=150.0)
+    p.add_argument("--mem-tol", type=float, default=300.0, help="memory gate tolerance MHz (300 covers the ~200 MHz landing-short)")
     p.add_argument("--volt-tol-mv", type=int, default=25)
     p.add_argument("--strict-voltage", action="store_true")
     p.add_argument("--busy-load", type=float, default=80.0)
     p.add_argument("--busy-clock", type=float, default=1800.0)
     p.add_argument("--min-decode", type=float, default=20.0)
     p.add_argument("--max-decode", type=float, default=400.0)
-    p.add_argument("--abort-similarity", type=float, default=0.5)
+    p.add_argument("--abort-similarity", type=float, default=0.5, help="abort threshold for count/prose/code similarity")
+    p.add_argument("--abort-similarity-long", type=float, default=0.2, help="abort threshold for longctx_decode (noisier)")
+    p.add_argument("--recheck-baseline", action="store_true", help="re-measure stock at the end (A/B/A); warns on drift")
+    p.add_argument("--no-idle-check", action="store_true", help="skip the pre-run GPU-busy warning")
     p.add_argument("--outdir", default=str(uv.REPORTS))
     return p.parse_args(argv)
 

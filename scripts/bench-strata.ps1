@@ -1,9 +1,16 @@
 # bench-strata.ps1 - benchmark the local Strata API (tokens/sec, time-to-first-token)
 # Usage: .\bench-strata.ps1 [-MaxTokens 192] [-Runs 2] [-PromptFile <path>] [-NoHwinfo] [-HwinfoInterval 1]
 #          [-SidecarRounds N]  run N rounds of sidecar embeddings+rerank (iGPU) concurrently with each run
+# If scripts are blocked by execution policy, run:
+#   powershell -ExecutionPolicy Bypass -File .\bench-strata.ps1 -Runs 5 ...
 # Telemetry: hwinfo-bench-collect.py samples HWiNFO64 sensors in the background;
 # every phase (warmup / run-N / warm-timings / cold-timings) is tagged and a
 # CSV + per-phase summary land in .\telemetry\ (collection is never fatal).
+# -TeleDuration auto-extends to cover the run; for long soaks pass it explicitly.
+# -SidecarRounds is OPTIONAL and needs the external npu-hybrid-lab sidecar on
+# port 8090; without it, runs proceed LLM-only. Not required for GPU tuning.
+# Defaults are a short smoke test; the kit's headline numbers used a long prompt
+# file + large -MaxTokens (the 24k coding bench).
 param(
     [int]$MaxTokens = 192,
     [int]$Runs = 2,
@@ -19,15 +26,21 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # --- Locate the running instance's API endpoint + key -------------------------
-$ready = Get-ChildItem "$env:LOCALAPPDATA\Strata\runtime\*.ready.json" |
+$readyDir = "$env:LOCALAPPDATA\Strata\runtime"
+$ready = Get-ChildItem "$readyDir\*.ready.json" -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $ready) {
+    throw "No Strata ready file in $readyDir. Start Strata and load a model first. (For a non-Strata OpenAI-compatible server, use undervolt_sweep.py --api-url/--api-key instead.)"
+}
 $readyJson = Get-Content $ready.FullName -Raw | ConvertFrom-Json
 $apiUrl  = $readyJson.api_url          # e.g. http://127.0.0.1:18500
 $modelId = $readyJson.model_id
 
-$cfg = Get-ChildItem "C:\Users\ME\.strata\data\native-instances\*.json" |
+$cfgDir = "$env:USERPROFILE\.strata\data\native-instances"
+$cfg = Get-ChildItem "$cfgDir\*.json" -ErrorAction SilentlyContinue |
     Where-Object { (Get-Content $_.FullName -Raw | ConvertFrom-Json).model_name -eq $modelId } |
     Select-Object -First 1
+if (-not $cfg) { throw "No Strata instance config for model '$modelId' in $cfgDir." }
 $apiKey = (Get-Content $cfg.FullName -Raw | ConvertFrom-Json).api_key
 
 $serverLog = "$env:LOCALAPPDATA\Strata\runtime\app-1.server.log"
@@ -47,16 +60,18 @@ try {
     Set-Content -LiteralPath (Join-Path $teleDir0 "gpu-state_$(Get-Date -Format 'yyyyMMdd-HHmmss').txt") -Value $gpuState -Encoding ascii
     $busy = @()
     for ($k = 0; $k -lt 5; $k++) {
-        $u = ((nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits) | Out-String).Trim()
-        $busy += [int]$u
+        $raw = (nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits | Out-String).Trim()
+        $first = ($raw -split "`n")[0].Trim()
+        $u = 0
+        if ([int]::TryParse($first, [ref]$u)) { $busy += $u }
         if ($k -lt 4) { Start-Sleep -Seconds 1 }
     }
-    if (($busy | Measure-Object -Maximum).Maximum -gt 10) {
+    if ($busy.Count -and ($busy | Measure-Object -Maximum).Maximum -gt 10) {
         Write-Host ("WARNING: GPU busy before the benchmark (util {0}%) - close other GPU apps for clean numbers" -f ($busy -join ','))
     }
 } catch { Write-Host "GPU state/idle check unavailable: $_" }
 
-$bodyFile = Join-Path $env:TEMP "strata-bench-body.json"
+$bodyFile = Join-Path $env:TEMP "strata-bench-body-$([guid]::NewGuid().ToString('N')).json"
 
 function Invoke-BenchRun {
     param([string]$Prompt, [int]$MaxTok)
@@ -248,7 +263,7 @@ function Start-SidecarLoad {
 
 # Warm-up run (excluded from results) so first-touch caches don't skew run 1
 Set-Phase "warmup"
-Write-Host "Warming up..." | Out-Null
+Write-Host "Warming up..."
 $null = Invoke-BenchRun -Prompt 'Say OK.' -MaxTok 8
 
 $results = for ($i = 1; $i -le $Runs; $i++) {
@@ -275,9 +290,16 @@ $results = for ($i = 1; $i -le $Runs; $i++) {
 }
 
 $results | Format-Table -AutoSize
-$avg = [math]::Round(($results | Measure-Object TokPerSec -Average).Average, 1)
-$best = ($results | Measure-Object TokPerSec -Maximum).Maximum
-Write-Host "Average decode speed: $avg tok/s   (best run: $best tok/s)"
+$m = $results | Measure-Object TokPerSec -Average -Minimum -Maximum
+$avg = [math]::Round($m.Average, 1)
+$spread = ""
+if ($m.Count -gt 1) {
+    $var = ($results | ForEach-Object { ([double]$_.TokPerSec - $m.Average) * ([double]$_.TokPerSec - $m.Average) } | Measure-Object -Sum).Sum / ($m.Count - 1)
+    $sd = [math]::Round([math]::Sqrt($var), 1)
+    $spread = "   (min $($m.Minimum) / max $($m.Maximum), sd $sd, n=$($m.Count))"
+}
+Write-Host "Average decode speed: $avg tok/s$spread"
+Write-Host "Note: with n=1-2 runs, single-digit-% differences are within noise; use -Runs 5+ and compare min/max overlap."
 
 # Engine-reported timings (prefill + decode), measured inside the engine.
 # WARM: reuses the streaming runs' prompt, so the prefix cache serves most of it.

@@ -21,6 +21,15 @@ New behaviour over all previous versions:
     (peak power/temp, clocks under load, throttle hits, PCIe error delta)
   * never fails the parent: exits 0 and records degraded status in summary
   * --list mode dumps matching sensor labels for re-tuning on new machines
+  * rows flushed to disk every ~30 s (a kill no longer loses the whole capture)
+  * reports effective Hz (distinct HWiNFO polls / elapsed) so a slow HWiNFO
+    polling period is visible instead of silently halving the resolution
+
+Clock convention: gpu_core_clock_mhz / gpu_mem_clock_mhz here are HWiNFO's
+"(measured)" sensors. Memory is the REAL clock (~1875-2000 MHz on a 3060);
+undervolt_sweep.py and nvidia-smi report the EFFECTIVE data rate (~7501-8001
+MHz = real x4 on GDDR6). The factor is memory-type dependent (GDDR6X differs),
+so do not compare this column to the sweep's mem numbers without converting.
 
 Usage:
     python hwinfo-bench-collect.py --out run.csv [--summary run.json]
@@ -348,70 +357,100 @@ def collect(out: Path, summary_path, interval, duration, wait,
     print(f"status=sampling columns={mapped}/{len(COLS)} "
           f"interval={interval}s")
 
-    # 2) sample until stop-file / duration
+    # 2) sample until stop-file / duration.
+    # Rows are appended to the CSV as they are taken and flushed every ~30 s,
+    # so a kill / crash still leaves the data collected so far (the old version
+    # held everything in memory and wrote only at the end).
+    if interval <= 0:
+        interval = 1.0
+    out.parent.mkdir(parents=True, exist_ok=True)
     rows = []
     tag = ""
     lost_since = None
     stale_poll = 0
     last_poll = None
-    while True:
-        if stop_file and Path(stop_file).exists():
-            break
-        if time.time() >= deadline:
-            break
-        if tag_file:
-            try:
-                t = Path(tag_file).read_text().strip()
-                if t and t != tag:
-                    tag = t
-            except OSError:
-                pass
-
-        r = read_sensors()
-        if not r["ok"]:
-            # transient-loss recovery: retry for up to 30 s before giving up
-            lost_since = lost_since or time.time()
-            if time.time() - lost_since > 30:
-                print("status=lost (mapping gone >30s)")
+    unique_polls = set()
+    fh = open(out, "w", newline="", encoding="utf-8")
+    w = csv.writer(fh)
+    w.writerow(["epoch_ms", "local_time", "tag"] + COLS)
+    last_flush = time.time()
+    try:
+        while True:
+            if stop_file and Path(stop_file).exists():
                 break
-            time.sleep(2.0)
-            continue
-        lost_since = None
-        poll = r["poll_time_epoch"]
-        stale_poll = stale_poll + 1 if poll == last_poll else 0
-        last_poll = poll
+            if time.time() >= deadline:
+                break
+            if tag_file:
+                try:
+                    t = Path(tag_file).read_text().strip()
+                    if t and t != tag:
+                        tag = t
+                except OSError:
+                    pass
 
-        vals = {}
-        for rd in r["readings"]:
-            vals.setdefault((rd["sensor"] + "|" + rd["label"]), rd["value"])
-        row = {"epoch_ms": int(time.time() * 1000),
-               "local_time": datetime.now().strftime("%H:%M:%S.%f")[:-3],
-               "tag": tag}
-        for col in COLS:
-            if col == "dram_power_w":
-                row[col] = round(sum(vals.get(k) or 0.0 for k in dram_keys), 3)
-            else:
-                v = vals.get(picks.get(col))
-                row[col] = round(float(v), 3) if v is not None else ""
-        rows.append(row)
-        time.sleep(interval)
+            r = read_sensors()
+            if not r["ok"]:
+                # transient-loss recovery: retry for up to 30 s before giving up
+                lost_since = lost_since or time.time()
+                if time.time() - lost_since > 30:
+                    print("status=lost (mapping gone >30s)")
+                    break
+                time.sleep(2.0)
+                continue
+            lost_since = None
+            poll = r["poll_time_epoch"]
+            stale_poll = stale_poll + 1 if poll == last_poll else 0
+            last_poll = poll
+            unique_polls.add(poll)
 
-    # 3) write CSV + summary
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["epoch_ms", "local_time", "tag"] + COLS)
-        for row in rows:
+            vals = {}
+            for rd in r["readings"]:
+                vals.setdefault((rd["sensor"] + "|" + rd["label"]), rd["value"])
+            row = {"epoch_ms": int(time.time() * 1000),
+                   "local_time": datetime.now().strftime("%H:%M:%S.%f")[:-3],
+                   "tag": tag}
+            for col in COLS:
+                if col == "dram_power_w":
+                    row[col] = round(sum(vals.get(k) or 0.0 for k in dram_keys), 3)
+                else:
+                    v = vals.get(picks.get(col))
+                    row[col] = round(float(v), 3) if v is not None else ""
+            rows.append(row)
             w.writerow([row["epoch_ms"], row["local_time"], row["tag"]]
                        + [row[c] for c in COLS])
-    summary = {"ok": True, "rows": len(rows), "degraded": stale_poll > 5,
+            if time.time() - last_flush >= 30:
+                fh.flush()
+                last_flush = time.time()
+            time.sleep(interval)
+    finally:
+        fh.flush()
+        fh.close()
+
+    # 3) summary. Effective Hz = distinct HWiNFO poll timestamps / elapsed time.
+    # If HWiNFO's own sensor polling period is slower than --interval (its
+    # default is 2000 ms), consecutive samples repeat the same poll and the
+    # real resolution is lower than requested -- report it instead of hiding it.
+    elapsed = max(time.time() - started, 1e-9)
+    effective_hz = len(unique_polls) / elapsed
+    requested_hz = 1.0 / interval
+    low_res = effective_hz < 0.8 * requested_hz
+    summary = {"ok": True, "rows": len(rows),
+               "degraded": stale_poll > 5 or low_res,
+               "effective_hz": round(effective_hz, 3),
+               "requested_hz": round(requested_hz, 3),
+               "unique_polls": len(unique_polls),
                "sensor_map": picks, "dram_sticks": len(dram_keys)}
+    if low_res:
+        summary["resolution_note"] = (
+            "effective %.2f Hz < requested %.2f Hz: lower HWiNFO's sensor "
+            "polling period (Settings -> polling) to <= %d ms for full "
+            "resolution." % (effective_hz, requested_hz, int(interval * 1000)))
     full = summarize(rows, picks, dram_keys, started, interval)
     summary.update({k: full[k] for k in ("duration_s", "interval",
                                          "columns", "derived", "by_tag")})
     if summary_path:
         Path(summary_path).write_text(json.dumps(summary, indent=1))
-    print(f"status=done rows={len(rows)} -> {out}")
+    print(f"status=done rows={len(rows)} effective_hz={effective_hz:.2f} -> {out}")
     if summary_path:
         print(f"summary -> {summary_path}")
     return 0

@@ -1,5 +1,5 @@
 # make-power-chart.py - SVG time-series chart (power / temp / clocks) from an hw_*.csv.
-# Usage: python make-power-chart.py telemetry\hw_<stamp>.csv out.html
+# Usage: python make-power-chart.py telemetry\hw_<stamp>.csv out.html ["optional title"]
 import csv
 import sys
 
@@ -39,6 +39,7 @@ def panel(title, xs, series, y0, h, color_map, unit):
 
 def main():
     src, out = sys.argv[1], sys.argv[2]
+    title = sys.argv[3] if len(sys.argv) > 3 else "GPU power / temperature / clock pattern"
     rows = list(csv.DictReader(open(src, encoding="utf-8")))
     t0 = f(rows[0], "epoch_ms")
     xs = [(f(r, "epoch_ms") - t0) / 1000.0 for r in rows]
@@ -61,7 +62,7 @@ def main():
 <style>body{background:#1e1e2e;color:#ddd;font-family:Segoe UI,Arial;margin:16px}
 .legend{margin:8px 0;font-size:13px}.legend span{margin-right:18px}
 .dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}</style></head><body>
-<h2>Heavy-load pattern &mdash; -5%% voltage-cap tune (1025 mV / 1950 MHz / mem 8001 / PL 187 W)</h2>
+<h2>""" + title + """</h2>
 <div class="legend">
 <span><i class="dot" style="background:#4fc3f7"></i>GPU power</span>
 <span><i class="dot" style="background:#81c784"></i>GPU temp</span>

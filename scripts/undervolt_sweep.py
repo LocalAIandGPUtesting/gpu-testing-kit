@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
-r"""undervolt_sweep.py - GPU core-undervolt sweep for Strata tokens/s, power and correctness.
+r"""undervolt_sweep.py - GPU core-undervolt sweep for a local LLM: tokens/s, power, correctness.
 
-New file for C:\LocalAI\Hardware-Lab. It does not modify any existing
-Hardware-Lab file. It reuses:
-  - sustained_inference_test._find_strata()  (locate the Strata API + key)
-  - hwinfo_reader.read_sensors()             (HWiNFO64 shared memory)
-  - exp1_benchmark_prompt.txt                (the fixed counting prompt)
-  - the cold-prefill idea from Documents\Strata\Workspace\sweep-prefill.ps1
-    (a random nonce at the start of the prompt defeats the prefix cache)
-and re-implements the request/capture logic of _exp1_generate.py and
-_exp1_capture.py because those hard-code temperature 0.6, do not keep the
-output text, and _exp1_capture only looks at prompts <= 1000 tokens.
+Kit version (rebased on the v2 sweep). Measures a same-day stock baseline, then
+core-voltage undervolt steps, gating every step on correctness and on the
+memory/voltage actually landing under load. Per-card values are measured or
+parameterised: peak voltage and core-clock target are measured in the baseline;
+power limit, memory offset/base and the busy thresholds are flags (defaults are
+the RTX 3060 worked example, NOT requirements).
 
-Steps: stock-voltage baseline, then core voltage -5 %, -10 %, -15 % of the
-under-load peak voltage, holding the core clock target (default 1950 MHz),
-memory +500 (8001 MHz) and power limit 187 W throughout.
+Portability vs the machine-specific original:
+  - prompts load from prompts/ (kit layout) or the script folder; a missing
+    long-prompt.txt warns loudly instead of silently using a tiny fallback.
+  - --model / --api-url / --api-key override the Strata defaults. Full engine
+    metrics (decode/prefill tok/s, draft acceptance) need Strata's /metrics.
+  - memory base clock is queried from the card (--mem-base to override); the
+    real->effective factor is --mem-clock-factor (4 on GDDR6; GDDR6X differs).
+  - --mem-tol default 300 (covers the ~200 MHz landing-short); longctx_decode
+    uses a lower similarity abort threshold (--abort-similarity-long) because
+    stock temp-0 long-context output is intrinsically noisy (0.2-0.5).
+  - restore() runs even if the first tool apply fails mid-write.
+
+Statistical safeguards (kept from v2, acceptance flag corrected):
+  - --recheck-baseline re-measures stock at the end (A/B/A) and warns on drift.
+  - summary carries decode_tok_s_min/max; QA speed columns are blanked.
+  - acceptance-drift is flagged PER workload/context (vs that workload's own
+    baseline), not against a single global average.
 
 See UNDERVOLT.md for usage.
 """
@@ -41,11 +51,23 @@ from pathlib import Path
 
 LAB = Path(__file__).resolve().parent
 sys.path.insert(0, str(LAB))
+PROMPTS_DIR = LAB / "prompts"
 
-REPORTS = Path(r"C:\LocalAI\Reports")
-MODEL = "qwen4-35b-a3b-gsq-rco-iq3_xxs"
-COUNT_PROMPT_FILE = LAB / "exp1_benchmark_prompt.txt"
-LONG_PROMPT_FILE = Path(r"C:\Users\ME\Documents\Strata\Workspace\long-prompt.txt")
+REPORTS = LAB / "reports"
+MODEL = "qwen4-35b-a3b-gsq-rco-iq3_xxs"   # default only; override with --model
+
+
+def _prompt_path(name):
+    """Kit layout keeps prompts in prompts/; also accept the script folder."""
+    for d in (PROMPTS_DIR, LAB):
+        p = d / name
+        if p.exists():
+            return p
+    return PROMPTS_DIR / name
+
+
+COUNT_PROMPT_FILE = _prompt_path("exp1_benchmark_prompt.txt")
+LONG_PROMPT_FILE = _prompt_path("long-prompt.txt")
 TOOL_CANDIDATES = [
     "simple-nvidia-undervolt",
     r"C:\Program Files\simple-nvidia-undervolt\simple-nvidia-undervolt.exe",
@@ -402,11 +424,16 @@ def summarize_busy(rows):
 # ---------------------------------------------------------------- Strata
 
 class Strata:
-    def __init__(self):
-        import sustained_inference_test as sit
-        self.url, self.key, _cli = sit._find_strata()
+    def __init__(self, model=None, url=None, key=None):
+        self.model = model or MODEL
+        if url and key:
+            self.url, self.key = url, key
+        else:
+            import sustained_inference_test as sit
+            self.url, self.key, _cli = sit._find_strata()
         if not (self.url and self.key):
-            raise StopSweep("Could not find the running Strata server (ready file / API key).")
+            raise StopSweep("Could not find the running Strata server (ready file / API key). "
+                            "Pass --api-url and --api-key to point at another server.")
         self.url = self.url.rstrip("/")
 
     def _req(self, path, body=None, timeout=1800):
@@ -419,7 +446,7 @@ class Strata:
             return json.loads(r.read())
 
     def chat(self, messages, max_tokens, seed, thinking, timeout=1800):
-        body = {"model": MODEL, "messages": messages, "max_tokens": max_tokens,
+        body = {"model": self.model, "messages": messages, "max_tokens": max_tokens,
                 "temperature": 0, "seed": seed, "stream": False}
         if not thinking:
             body["chat_template_kwargs"] = {"enable_thinking": False}
@@ -571,7 +598,7 @@ class Sweep:
         lines = []
         lines.append("Undervolt sweep plan (session %s)" % self.session)
         lines.append("  mode: %s" % ("manual (you apply each setting)" if a.manual else "tool (simple-nvidia-undervolt)"))
-        lines.append("  memory: +%d MHz (expect ~%d MHz effective under load)" % (a.mem_offset, 7501 + a.mem_offset))
+        lines.append("  memory: +%d MHz (expect ~%d MHz effective under load)" % (a.mem_offset, self.mem_base_clock() + a.mem_offset))
         lines.append("  power limit: must be %d W (never changed by this script)" % a.power_limit)
         peak = self.peak_mv if self.peak_mv else 1081
         lines.append("  peak voltage reference: %s" % (
@@ -641,23 +668,54 @@ class Sweep:
                 "--mem-offset", str(self.a.mem_offset), "--no-persist"]
 
     # ---- GPU state
+    def mem_base_clock(self):
+        """Factory base memory clock (the tool's --mem-offset reference).
+        Queried from the card instead of hardcoding the 3060's 7501 MHz."""
+        if self.a.mem_base:
+            return float(self.a.mem_base)
+        if getattr(self, "_mem_base", None) is None:
+            try:
+                self._mem_base = smi_query(["clocks.max.memory"])[0] or 7501.0
+            except Exception:
+                self._mem_base = 7501.0
+        return self._mem_base
+
+    def idle_check(self):
+        """Warn (non-fatal) if the GPU is busy before the sweep starts."""
+        if self.a.no_idle_check:
+            return
+        busy = []
+        for _ in range(5):
+            try:
+                u = smi_query(["utilization.gpu"])[0]
+            except Exception:
+                return
+            if u is not None and u > 10:
+                busy.append(int(u))
+            time.sleep(1.0)
+        if busy:
+            self.log("WARNING: GPU looks busy before the sweep (util %s%%). Close "
+                     "chats/agents or the results will be contaminated." % busy)
+
     def check_power_limit(self, where):
         pl, enf = (smi_query(["power.limit", "enforced.power.limit"]) + [None, None])[:2]
         self.log("power limit (%s): set %s W, enforced %s W" % (where, pl, enf))
         if pl is None or abs(pl - self.a.power_limit) > 0.6:
             raise StopSweep("Power limit is %s W, expected %d W. Set it to %d W "
-                            "yourself (e.g. Afterburner power limit 110%%) and "
+                            "yourself (e.g. gpu-tune.py apply --pl <max>) and "
                             "re-run. This script never changes the power limit."
                             % (pl, self.a.power_limit, self.a.power_limit))
 
     def apply_tool(self, cmd, what):
         self.log("%s: %s" % (what, self.cmd_str(cmd)))
+        # Mark intent BEFORE the call: if the tool fails mid-write and leaves a
+        # partial curve, restore() must still run (it skips when tuned=False).
+        self.tuned = True
         rc, out = run_cmd(cmd, timeout=120)
         for ln in out.splitlines()[-12:]:
             self.log("    | " + ln)
         if rc != 0:
             raise StopSweep("%s failed (exit %d)" % (what, rc))
-        self.tuned = True
         time.sleep(self.a.settle)
 
     def manual_pause(self, text):
@@ -699,7 +757,7 @@ class Sweep:
 
         def gen():
             try:
-                body = {"model": MODEL, "messages": [{"role": "user", "content":
+                body = {"model": self.strata.model, "messages": [{"role": "user", "content":
                         "Count from 1 to 3000, one number per line, no other text."}],
                         "max_tokens": 3000, "temperature": 0, "seed": self.a.seed,
                         "stream": True}
@@ -745,8 +803,8 @@ class Sweep:
             raise StopSweep("verification: only %d busy samples from HWiNFO" % len(rows))
         mem_real = median([fnum(r.get("mem_clock_real_mhz")) for r in rows])
         smi_mem = smi_query(["clocks.current.memory"])[0]
-        eff = mem_real * 4 if mem_real else None
-        expect = 7501 + self.a.mem_offset
+        eff = mem_real * self.a.mem_clock_factor if mem_real else None
+        expect = self.mem_base_clock() + self.a.mem_offset
         volt = [fnum(r.get("voltage_v")) for r in rows if fnum(r.get("voltage_v")) is not None]
         clk = median([fnum(r.get("clock_mhz")) for r in rows])
         self.log("verify %s: memory HWiNFO %.0f MHz real (~%.0f effective), nvidia-smi %s; "
@@ -890,10 +948,13 @@ class Sweep:
 
     def long_corpus(self):
         if LONG_PROMPT_FILE.exists():
-            base = LONG_PROMPT_FILE.read_text(encoding="utf-8")
-        else:
-            base = PREFILL_FALLBACK
-        return base
+            return LONG_PROMPT_FILE.read_text(encoding="utf-8")
+        if not getattr(self, "_warned_fallback", False):
+            self._warned_fallback = True
+            self.log("WARNING: long-prompt.txt not found at %s; using a tiny repeated "
+                     "fallback corpus. Long-context results will NOT match the published "
+                     "session. Put long-prompt.txt in prompts/." % LONG_PROMPT_FILE)
+        return PREFILL_FALLBACK
 
     def long_text(self, target_tokens, tail):
         # ~3.3 chars/token for this prose; the actual count is recorded from usage.
@@ -968,11 +1029,15 @@ class Sweep:
             hard = [f for f in flags if f.startswith("implausible") or f == "empty output"]
             if hard:
                 raise StopSweep("implausible output in %s/%s: %s" % (name, workload, "; ".join(hard)))
+            # Long-context prose is intrinsically noisy (stock temp-0 runs land
+            # at 0.2-0.5 similarity), so it gets a lower abort threshold than
+            # the structured count/prose/code workloads.
+            sim_thr = a.abort_similarity_long if workload == "longctx_decode" else a.abort_similarity
             if kind == "decode" and row["similarity_vs_baseline"] != "" and \
                     fnum(row["similarity_vs_baseline"]) is not None and \
-                    fnum(row["similarity_vs_baseline"]) < a.abort_similarity:
-                raise StopSweep("output diverged strongly from baseline (similarity %s) in %s/%s - "
-                                "possible instability" % (row["similarity_vs_baseline"], name, workload))
+                    fnum(row["similarity_vs_baseline"]) < sim_thr:
+                raise StopSweep("output diverged strongly from baseline (similarity %s < %s) in %s/%s - "
+                                "possible instability" % (row["similarity_vs_baseline"], sim_thr, name, workload))
             return row
 
         for i in range(1, a.runs + 1):
@@ -1034,7 +1099,7 @@ class Sweep:
                   "temp_max_c", "hotspot_max_c", "pl_power_frac", "pl_thermal_frac",
                   "draft_accept_rate", "similarity_min", "known_answer_pass", "flags"]
         base = {}
-        base_acc = None
+        base_acc = {}
         out_rows = []
         order = [s["name"] for s in self.steps]
         for (step, wl, ctx), rs in sorted(groups.items(), key=lambda kv: (order.index(kv[0][0]) if kv[0][0] in order else 99, kv[0][1], kv[0][2])):
@@ -1071,7 +1136,7 @@ class Sweep:
                 base[(wl, ctx)] = (dec, pre, pw, tpj)
                 accs = [fnum(r["draft_accept_rate"]) for r in rs if fnum(r["draft_accept_rate"]) is not None]
                 if accs:
-                    base_acc = mean(accs)
+                    base_acc[(wl, ctx)] = mean(accs)
             b = base.get((wl, ctx))
             if b:
                 row["decode_change_pct"] = r1(pct_change(dec, b[0]))
@@ -1084,11 +1149,13 @@ class Sweep:
                           "decode_change_pct", "prefill_tok_s_median", "prefill_change_pct"):
                     row[k] = ""
             out_rows.append(row)
-        if base_acc is not None:
-            for row in out_rows:
-                rate = fnum(row.get("draft_accept_rate"))
-                if rate is not None and row.get("kind") == "decode" and abs(rate - base_acc) > 0.03:
-                    row["flags"] = "; ".join([x for x in [row["flags"], "acceptance-drift vs baseline"] if x])
+        for row in out_rows:
+            rate = fnum(row.get("draft_accept_rate"))
+            ba = base_acc.get((row["workload"], row["context_target"]))
+            if rate is not None and ba is not None and row.get("kind") == "decode" \
+                    and abs(rate - ba) > 0.03:
+                row["flags"] = "; ".join([x for x in [row["flags"],
+                    "acceptance-drift vs baseline (%+.3f)" % (rate - ba)] if x])
         for row in out_rows:
             if row["step"] == "baseline-check":
                 ch = fnum(row.get("decode_change_pct"))
@@ -1169,8 +1236,18 @@ class Sweep:
             if "voltage_v" in missing and self.peak_mv is None:
                 raise StopSweep("GPU core voltage sensor not found and no --peak-mv given")
         self.sampler_template = probe
-        self.strata = Strata()
+        self.strata = Strata(a.model, a.api_url, a.api_key)
         Sampler.mapping_template = dict(probe.mapping)
+        try:
+            rc, out = run_cmd(["nvidia-smi", "--query-gpu=driver_version",
+                               "--format=csv,noheader,nounits"])
+            driver = out.splitlines()[0].strip() if rc == 0 and out else "?"
+        except Exception:
+            driver = "?"
+        self.log("model: %s | driver: %s | memory base: %.0f MHz (x%g factor)"
+                 % (self.strata.model, driver, self.mem_base_clock(),
+                    self.a.mem_clock_factor))
+        self.idle_check()
 
         self.out.mkdir(parents=True, exist_ok=True)
         for ln in self.plan():
@@ -1209,11 +1286,16 @@ def parse_args(argv=None):
     p.add_argument("--manual", action="store_true", help="pause so you can apply each setting yourself")
     p.add_argument("--tool", help="path to simple-nvidia-undervolt.exe")
     p.add_argument("--allow-afterburner", action="store_true", help="continue even if MSI Afterburner is running")
+    p.add_argument("--model", default=MODEL, help="model id served by the API (default: the kit's example model)")
+    p.add_argument("--api-url", default=None, help="override the auto-discovered Strata API url")
+    p.add_argument("--api-key", default=None, help="override the auto-discovered API key (use with --api-url)")
     p.add_argument("--steps", type=int, nargs="+", default=[5, 10, 15], help="undervolt percentages (default 5 10 15)")
     p.add_argument("--peak-mv", type=int, default=None, help="under-load peak voltage in mV (default: measure in baseline)")
     p.add_argument("--core-mhz", type=int, default=None, help="core clock target (default: baseline under-load median)")
-    p.add_argument("--mem-offset", type=int, default=500)
-    p.add_argument("--power-limit", type=int, default=187)
+    p.add_argument("--mem-offset", type=int, default=500, help="memory offset MHz (default 500 = 3060 example)")
+    p.add_argument("--mem-base", type=int, default=None, help="factory base memory clock MHz (default: queried from card)")
+    p.add_argument("--mem-clock-factor", type=float, default=4.0, help="HWiNFO real->effective memory factor (4 on GDDR6; GDDR6X differs)")
+    p.add_argument("--power-limit", type=int, default=187, help="required power limit W (default 187 = 3060 example; set per card)")
     p.add_argument("--runs", type=int, default=3, help="measured counting runs per step")
     p.add_argument("--realistic-runs", type=int, default=2, help="prose and code runs per step")
     p.add_argument("--long-runs", type=int, default=1, help="long-context runs per length per step")
@@ -1221,7 +1303,7 @@ def parse_args(argv=None):
     p.add_argument("--count-tokens", type=int, default=6000)
     p.add_argument("--realistic-tokens", type=int, default=700)
     p.add_argument("--qa-tokens", type=int, default=1500)
-    p.add_argument("--long-decode-tokens", type=int, default=400)
+    p.add_argument("--long-decode-tokens", type=int, default=1500, help="decode length after a long context (longer averages out draft-acceptance luck)")
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 16384, 32768])
     p.add_argument("--max-context", type=int, default=131072, help="model's configured context")
     p.add_argument("--skip-realistic", action="store_true")
@@ -1231,14 +1313,16 @@ def parse_args(argv=None):
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--settle", type=float, default=5.0)
     p.add_argument("--verify-seconds", type=float, default=25.0)
-    p.add_argument("--mem-tol", type=float, default=150.0)
+    p.add_argument("--mem-tol", type=float, default=300.0, help="memory gate tolerance MHz (300 covers the ~200 MHz landing-short seen on this card/driver)")
     p.add_argument("--volt-tol-mv", type=int, default=25)
     p.add_argument("--strict-voltage", action="store_true", help="stop if the voltage cap is not observed")
     p.add_argument("--busy-load", type=float, default=80.0)
-    p.add_argument("--busy-clock", type=float, default=1800.0)
+    p.add_argument("--busy-clock", type=float, default=1800.0, help="min core clock MHz to count a sample as busy (lower this on slower cards)")
     p.add_argument("--min-decode", type=float, default=20.0)
     p.add_argument("--max-decode", type=float, default=400.0)
-    p.add_argument("--abort-similarity", type=float, default=0.5)
+    p.add_argument("--abort-similarity", type=float, default=0.5, help="abort threshold for count/prose/code similarity")
+    p.add_argument("--abort-similarity-long", type=float, default=0.2, help="abort threshold for longctx_decode (noisier; stock temp-0 lands 0.2-0.5)")
+    p.add_argument("--no-idle-check", action="store_true", help="skip the pre-run GPU-busy warning")
     p.add_argument("--recheck-baseline", action="store_true",
                    help="re-measure stock at the end (A/B/A); warns if the final baseline drifts")
     p.add_argument("--outdir", default=str(REPORTS))

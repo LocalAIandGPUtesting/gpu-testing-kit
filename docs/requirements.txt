@@ -1,0 +1,15 @@
+# Python dependencies for the GPU testing kit (Windows).
+# Everything else the scripts use is Python standard library.
+#
+# gpu-tune.py does `import pynvml`. The maintained binding that provides the
+# `pynvml` module AND the newer clock-offset API (nvmlDeviceSetClockOffsets /
+# nvmlClockOffset_v1) is nvidia-ml-py 12.x. The old standalone `pynvml` 11.x
+# lacks those symbols and fails with AttributeError.
+#
+# Use a recent 12.x release; the clock-offset calls also need a recent NVIDIA
+# driver and an elevated terminal. If you see AttributeError on
+# nvmlDeviceSetClockOffsets, upgrade this package and your driver.
+nvidia-ml-py>=12.0
+
+# Optional: only if you prefer the legacy import name explicitly.
+# pynvml  # now a shim that depends on nvidia-ml-py; not required if the above is installed

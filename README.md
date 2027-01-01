@@ -16,13 +16,14 @@ outcome, not requirements.
 | `scripts/bench-strata.ps1` | 24k-token benchmark harness against the local Strata API (runs + warm/cold timing passes, optional HWiNFO telemetry) |
 | `scripts/hwinfo-bench-collect.py` | HWiNFO64 telemetry collector (1 Hz CSV; writes at the end — the file appearing late is normal) |
 | `scripts/hwinfo_reader.py` | HWiNFO sensor-name resolution used by `undervolt_sweep.py` (imported at runtime — must sit next to it) |
+| `scripts/hwlib.py` | Shared helpers imported by `sustained_inference_test.py` and the sweep's Strata client (must sit next to them) |
 | `scripts/analyze-load.py` | Working-time stats from a telemetry CSV (`analyze-load.py <csv> --load 80`) |
 | `scripts/make-power-chart.py` | Power/temp/clock chart (`make-power-chart.py <csv> <out.html>`, positional args only) |
 | `scripts/gpu-tune.py` | NVML power-limit + clock status/apply (`gpu-tune.py apply --pl 187`) |
 | `scripts/gpu-tune.bat` | Logon re-application template (edit the paths to your machine) |
 | `scripts/analyze_bench.py`, `ANALYZER.md`, `sustained_inference_test.py` | Longer-run analysis and sustained-inference testing |
 | `scripts/bench_suite.py` | Step-order control wrapping the undervolt/memory/core sweeps — `--order interleaved` gives A/B/A/B (seeded, `order_index` recorded per row) |
-| `prompts/` | The benchmark prompts used for every number in this kit |
+| `scripts/prompts/` | The benchmark prompts used for every number in this kit — the sweep loads them from the `prompts/` folder next to the scripts, so keep them there |
 | `examples/` | One complete real session: telemetry CSVs, logs, sweep summaries, charts, notes |
 
 ## Prerequisites
